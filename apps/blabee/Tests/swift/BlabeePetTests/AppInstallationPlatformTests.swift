@@ -128,6 +128,82 @@ struct AppInstallationProcessGuardTests {
         let callback: @Sendable (URL) throws -> Void = guarder.requireInactive
         try callback(application)
     }
+
+    @Test("A deleted executable does not block replacement")
+    func deletedExecutableDoesNotBlock() throws {
+        let guarder = AppInstallationProcessGuard(snapshot: {
+            [
+                .executableUnlinked,
+                .running(executableURL: URL(fileURLWithPath: "/usr/libexec/runningboardd")),
+                .exited,
+                .executableUnlinked,
+            ]
+        })
+        try guarder.requireInactive(application)
+
+        // The same result through the reader: both path reads and the signature
+        // lookup give nothing, and the deletion is reported twice.
+        let token = AppInstallationProcessReader.Token(
+            processID: 42, parentProcessID: 1, effectiveUserID: 501
+        )
+        let unlinkedReads = InstallationLockedSequence([true])
+        let reader = AppInstallationProcessReader(
+            processIDs: { [42] },
+            state: { _ in .running(token) },
+            executableURL: { _ in nil },
+            protectedExecutableURL: { _ in nil },
+            executableUnlinked: { _ in unlinkedReads.next() }
+        )
+        #expect(try reader.snapshot() == [.executableUnlinked])
+        #expect(unlinkedReads.readCount == 2)
+        try AppInstallationProcessGuard(snapshot: { try reader.snapshot() }).requireInactive(application)
+    }
+
+    @Test("A deleted executable does not hide a process running inside the bundle")
+    func deletedExecutableDoesNotHideBundleProcess() {
+        let executable = application.appendingPathComponent("Contents/Resources/claude/node/bin/node")
+        for observations: [AppInstallationProcessObservation] in [
+            [.executableUnlinked, .running(executableURL: executable)],
+            [.running(executableURL: executable), .executableUnlinked],
+        ] {
+            let guarder = AppInstallationProcessGuard(snapshot: { observations })
+            #expect(throws: AppInstallationPlatformError.applicationActive) {
+                try guarder.requireInactive(application)
+            }
+        }
+        // Unknown state elsewhere keeps failing closed next to a deleted executable.
+        let unknown = AppInstallationProcessGuard(snapshot: { [.executableUnlinked, .unavailable] })
+        #expect(throws: AppInstallationPlatformError.processInspectionUnavailable) {
+            try unknown.requireInactive(application)
+        }
+
+        // A reported deletion never overrides a path that was resolved, whether
+        // by the signature lookup or by an earlier read of the same process.
+        let token = AppInstallationProcessReader.Token(
+            processID: 42, parentProcessID: 1, effectiveUserID: 501
+        )
+        let protected = AppInstallationProcessReader(
+            processIDs: { [42] },
+            state: { _ in .running(token) },
+            executableURL: { _ in nil },
+            protectedExecutableURL: { _ in executable },
+            executableUnlinked: { _ in true }
+        )
+        #expect(protected.observe(42) == .running(executableURL: executable))
+        #expect(throws: AppInstallationPlatformError.applicationActive) {
+            try AppInstallationProcessGuard(snapshot: { try protected.snapshot() })
+                .requireInactive(application)
+        }
+        let paths = InstallationLockedSequence<URL?>([executable, nil])
+        let intermittent = AppInstallationProcessReader(
+            processIDs: { [42] },
+            state: { _ in .running(token) },
+            executableURL: { _ in paths.next() },
+            protectedExecutableURL: { _ in nil },
+            executableUnlinked: { _ in true }
+        )
+        #expect(intermittent.observe(42) == .unavailable)
+    }
 }
 
 @Suite("App installation process snapshot")
@@ -252,6 +328,131 @@ struct AppInstallationProcessReaderTests {
             protectedExecutableURL: { _ in nil }
         )
         #expect(reader.observe(42) == .unavailable)
+    }
+
+    @Test("A live process whose executable file was deleted is observed as unlinked")
+    func deletedExecutableIsObservedAsUnlinked() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("blabee-install-platform-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("waiter.c")
+        let helper = directory.appendingPathComponent("waiter")
+        // The one real process this test starts. It announces that it is
+        // running, then waits on its input, so it ends when this test closes
+        // the pipe or exits. Compiling uses the existing Xcode toolchain.
+        try Data(#"""
+        #include <unistd.h>
+        int main(void) {
+            if (write(1, "ready\n", 6) != 6) return 12;
+            char byte;
+            (void)read(0, &byte, 1);
+            return 0;
+        }
+        """#.utf8).write(to: source)
+        let compiler = Process()
+        compiler.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        compiler.arguments = ["clang", source.path, "-o", helper.path]
+        try compiler.run()
+        compiler.waitUntilExit()
+        try #require(
+            compiler.terminationReason == .exit && compiler.terminationStatus == 0,
+            "xcrun clang could not build the helper process"
+        )
+        let process = Process()
+        let input = Pipe()
+        let output = Pipe()
+        process.executableURL = helper
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        defer {
+            if process.isRunning { process.terminate() }
+            process.waitUntilExit()
+        }
+        // The readiness line is the only synchronisation: the helper is past
+        // its first-launch checks and running its own code before the file goes.
+        try #require(
+            try output.fileHandleForReading.read(upToCount: 6) == Data("ready\n".utf8),
+            "the helper process did not start"
+        )
+        let pid = process.processIdentifier
+        let reader = AppInstallationProcessReader.live
+        #expect(reader.observe(pid) == .running(
+            executableURL: URL(fileURLWithPath: helper.path).resolvingSymlinksInPath().standardizedFileURL
+        ))
+        #expect(!reader.executableUnlinked(pid))
+
+        try FileManager.default.removeItem(at: helper)
+
+        #expect(reader.executableURL(pid) == nil)
+        #expect(reader.executableUnlinked(pid))
+        let observation = reader.observe(pid)
+        // Liveness is read after the observation: the result describes a
+        // process that was still running, not one that exited under the reads.
+        var aliveAfterObservation = false
+        if case .running(let token) = reader.state(pid), token.processID == pid {
+            aliveAfterObservation = process.isRunning
+        }
+        #expect(observation == .executableUnlinked)
+        #expect(aliveAfterObservation)
+        try AppInstallationProcessGuard(snapshot: { [observation] })
+            .requireInactive(URL(fileURLWithPath: "/Applications/Blabee.app"))
+    }
+
+    @Test("A pathless process that is not deleted still makes inspection incomplete", arguments: [
+        [false],
+        [true, false],
+        [false, true],
+    ])
+    func pathlessProcessThatIsNotDeletedIsIncomplete(_ unlinkedReads: [Bool]) {
+        let token = token
+        let reads = InstallationLockedSequence(unlinkedReads)
+        let reader = AppInstallationProcessReader(
+            processIDs: { [42] },
+            state: { _ in .running(token) },
+            executableURL: { _ in nil },
+            protectedExecutableURL: { _ in nil },
+            executableUnlinked: { _ in reads.next() }
+        )
+        let observation = reader.observe(42)
+        #expect(observation == .unresolvedExecutable)
+        // Deleted executables elsewhere on the Mac do not excuse this one.
+        let guarder = AppInstallationProcessGuard(snapshot: { [.executableUnlinked, observation] })
+        #expect(throws: AppInstallationPlatformError.processInspectionIncomplete) {
+            try guarder.requireInactive(URL(fileURLWithPath: "/Applications/Blabee.app"))
+        }
+    }
+
+    @Test("a deleted executable is only reported while the process state stays unchanged")
+    func unlinkedReadsUnderChangedStateStayUnresolved() {
+        let recycled = AppInstallationProcessReader.Token(
+            processID: 42, parentProcessID: 100, effectiveUserID: 501
+        )
+        for last in [AppInstallationProcessReader.State.running(recycled), .exited, .unavailable] {
+            let states = InstallationLockedSequence([
+                AppInstallationProcessReader.State.running(token), .running(token), .running(token), last,
+            ])
+            let reader = AppInstallationProcessReader(
+                processIDs: { [42] },
+                state: { _ in states.next() },
+                executableURL: { _ in nil },
+                protectedExecutableURL: { _ in nil },
+                executableUnlinked: { _ in true }
+            )
+            #expect(reader.observe(42) == .unresolvedExecutable)
+            #expect(states.readCount == 4)
+        }
+    }
+
+    @Test("the live reader does not report a running or missing process as deleted")
+    func liveReaderDoesNotReportOtherFailuresAsDeleted() {
+        let reader = AppInstallationProcessReader.live
+        // This test process: its executable still has a path.
+        #expect(!reader.executableUnlinked(getpid()))
+        // Above the kernel's PID range: no such process, which is not a deleted file.
+        #expect(!reader.executableUnlinked(Int32.max))
     }
 }
 
@@ -418,6 +619,20 @@ struct AppInstallationApplicationOpenerTests {
             workspace: workspace, installedIdentity: { _ in identity },
             runningIdentity: { _, _ in identity },
             processObservation: { _ in .unresolvedExecutable }
+        )
+        await #expect(throws: AppInstallationPlatformError.processInspectionUnavailable) {
+            try await opener.openInstalled(applicationURL: application, expectedIdentity: identity)
+        }
+    }
+
+    @Test("A launched app whose executable is unlinked is still rejected")
+    func launchedUnlinkedExecutableIsRejected() async {
+        let workspace = InstallationWorkspaceStub()
+        workspace.application = runningApplication()
+        let opener = AppInstallationApplicationOpener(
+            workspace: workspace, installedIdentity: { _ in identity },
+            runningIdentity: { _, _ in identity },
+            processObservation: { _ in .executableUnlinked }
         )
         await #expect(throws: AppInstallationPlatformError.processInspectionUnavailable) {
             try await opener.openInstalled(applicationURL: application, expectedIdentity: identity)

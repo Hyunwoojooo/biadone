@@ -50,6 +50,10 @@ enum AppInstallationProcessObservation: Equatable, Sendable {
     case running(executableURL: URL)
     case exited
     case unresolvedExecutable
+    /// Live, but the kernel reports that its executable file no longer exists
+    /// (deleted while it kept running). Only the replacement guard tells this
+    /// apart from `unresolvedExecutable`; every other consumer rejects both.
+    case executableUnlinked
     case unavailable
 }
 
@@ -89,6 +93,14 @@ struct AppInstallationProcessGuard: Sendable {
                 break
             case .unresolvedExecutable:
                 hasUnresolvedExecutable = true
+            case .executableUnlinked:
+                // A file inside the bundle about to be replaced still has a
+                // path, so a process whose executable has no path is not
+                // running a file being replaced (typically another app that
+                // was updated or deleted while it ran). Real users of the
+                // installed binary are refused independently by the exclusive
+                // executable lease (AppRuntimeUseLease).
+                break
             case .unavailable:
                 hasUnavailableEvidence = true
             }
@@ -98,8 +110,8 @@ struct AppInstallationProcessGuard: Sendable {
         }
         if hasUnresolvedExecutable {
             // Enumeration succeeded, but some live executable paths could not
-            // be resolved (for example after another app unlinked an update).
-            // Keep this distinct from being unable to enumerate processes.
+            // be resolved for a reason other than a deleted file. Keep this
+            // distinct from being unable to enumerate processes.
             throw AppInstallationPlatformError.processInspectionIncomplete
         }
     }
@@ -125,12 +137,16 @@ struct AppInstallationProcessReader: Sendable {
     let state: @Sendable (Int32) -> State
     let executableURL: @Sendable (Int32) -> URL?
     let protectedExecutableURL: @Sendable (Int32) -> URL?
+    /// Why a path read gave nothing: true only when the executable file itself
+    /// is gone. Permission, transient and any other failure must stay false.
+    var executableUnlinked: @Sendable (Int32) -> Bool = { _ in false }
 
     static let live = AppInstallationProcessReader(
         processIDs: liveProcessIDs,
         state: liveState,
         executableURL: liveExecutableURL,
-        protectedExecutableURL: liveProtectedExecutableURL
+        protectedExecutableURL: liveProtectedExecutableURL,
+        executableUnlinked: liveExecutableUnlinked
     )
 
     func snapshot() throws -> [AppInstallationProcessObservation] {
@@ -159,7 +175,15 @@ struct AppInstallationProcessReader: Sendable {
             let after = state(processID)
             if after == .exited { return .exited }
             guard after == before else { continue }
-            if first == nil, second == nil, !sawExecutable { return .unresolvedExecutable }
+            if first == nil, second == nil, !sawExecutable {
+                // Neither the kernel path nor the signature lookup named a
+                // file. Only a deletion reported twice under this same process
+                // state is classified apart; anything else stays unresolved.
+                guard executableUnlinked(processID), executableUnlinked(processID),
+                      state(processID) == before
+                else { return .unresolvedExecutable }
+                return .executableUnlinked
+            }
             guard let first, let second else { continue }
             guard first == second else { continue }
             return .running(executableURL: second)
@@ -230,6 +254,18 @@ struct AppInstallationProcessReader: Sendable {
               path.hasPrefix("/")
         else { return nil }
         return URL(fileURLWithPath: path)
+    }
+
+    private static func liveExecutableUnlinked(_ processID: Int32) -> Bool {
+        // ENOENT is the kernel's answer when nothing exists any more at the
+        // path the running program was loaded from. EPERM, ESRCH (exited or
+        // zombie) and every other failure are not evidence of a deleted file.
+        var buffer = [UInt8](repeating: 0, count: 4 * 1_024)
+        return buffer.withUnsafeMutableBytes { bytes in
+            errno = 0
+            return proc_pidpath(processID, bytes.baseAddress, UInt32(bytes.count)) <= 0
+                && errno == ENOENT
+        }
     }
 
     private static func liveProtectedExecutableURL(_ processID: Int32) -> URL? {
@@ -406,7 +442,7 @@ final class AppInstallationApplicationOpener {
                 }
             case .exited:
                 throw AppInstallationPlatformError.launchedProcessExited
-            case .unavailable, .unresolvedExecutable:
+            case .unavailable, .unresolvedExecutable, .executableUnlinked:
                 throw AppInstallationPlatformError.processInspectionUnavailable
             }
             if snapshot.isFinishedLaunching {
