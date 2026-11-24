@@ -22,6 +22,10 @@
 //   --build N                    required, the new build number
 //   --previous-app PATH          signed Blabee.app of the previous public build
 //                                (default: build/release-public-*-r<N-1 or older>/signed-app)
+//   --second-previous-app PATH   signed Blabee.app of a second public build that is listed
+//                                as well (default: the newest finalized release folder's
+//                                app that is not the previous app, if there is one). Pass
+//                                it when that folder was finalized but never published (r94).
 //   --node-runtime DIR           prepared runtime whose node/ binary is reused
 //                                (default: the previous release folder's claude-runtime)
 //   --identity NAME --team-id ID Developer ID identity (defaults: current team)
@@ -55,8 +59,8 @@ export function parseReleaseArguments(argv) {
   const [step, ...rest] = argv;
   if (![...STEPS, 'all'].includes(step)) throw new Error(`Unknown step: ${step ?? '(none)'}. Use one of ${[...STEPS, 'all'].join(', ')}.`);
   const options = { step, identity: DEFAULT_IDENTITY, teamID: DEFAULT_TEAM };
-  const names = new Map([['--build', 'build'], ['--previous-app', 'previousApp'], ['--node-runtime', 'nodeRuntime'],
-    ['--identity', 'identity'], ['--team-id', 'teamID'], ['--output', 'output']]);
+  const names = new Map([['--build', 'build'], ['--previous-app', 'previousApp'], ['--second-previous-app', 'secondPreviousApp'],
+    ['--node-runtime', 'nodeRuntime'], ['--identity', 'identity'], ['--team-id', 'teamID'], ['--output', 'output']]);
   for (let index = 0; index < rest.length; index += 2) {
     const key = names.get(rest[index]);
     if (!key || rest[index + 1] === undefined) throw new Error(`Unknown or incomplete argument: ${rest[index]}`);
@@ -64,7 +68,7 @@ export function parseReleaseArguments(argv) {
   }
   if (!/^[1-9][0-9]{0,4}$/.test(options.build ?? '')) throw new Error('--build must be a positive integer');
   options.build = Number(options.build);
-  for (const key of ['previousApp', 'nodeRuntime', 'output']) if (options[key]) options[key] = resolve(options[key]);
+  for (const key of ['previousApp', 'secondPreviousApp', 'nodeRuntime', 'output']) if (options[key]) options[key] = resolve(options[key]);
   return options;
 }
 
@@ -92,33 +96,58 @@ export async function createReleaseTag(build, commit, git = args => execFile('gi
   return { name, commit, created: true };
 }
 
-async function previousReleaseFolder(build) {
-  const folders = (await readdir(join(root, 'build')).catch(() => []))
+// The two most recently finalized release folders below `build`, newest first.
+// Two, because a finalized build may never be published (r94): the app keeps
+// listing the published build before it. The app's list holds at most two.
+async function previousReleaseFolders(build, buildRoot) {
+  const folders = (await readdir(buildRoot).catch(() => []))
     .map(name => ({ name, build: Number(name.match(/^release-public-\d{8}-r(\d+)$/)?.[1]) }))
     .filter(entry => entry.build && entry.build < build).sort((a, b) => b.build - a.build);
+  const finalized = [];
   for (const entry of folders) {
-    const folder = join(root, 'build', entry.name);
+    const folder = join(buildRoot, entry.name);
     // A discarded build (r90) has no finalize evidence; never use it as "previous".
     if (await exists(join(folder, 'signed-app/Blabee.app'))
         && (await exists(join(folder, 'step-finalize.json')) || await exists(join(folder, 'notarized-artifact-validation.json')))) {
-      return folder;
+      finalized.push(folder);
+      if (finalized.length === 2) break;
     }
   }
-  return null;
+  return finalized;
 }
 
-async function context(options) {
-  const output = options.output ?? join(root, 'build', `release-public-${today()}-r${options.build}`);
-  const existing = (await readdir(join(root, 'build')).catch(() => [])).find(name => name.endsWith(`-r${options.build}`)
+export async function releaseContext(options, buildRoot = join(root, 'build')) {
+  const output = options.output ?? join(buildRoot, `release-public-${today()}-r${options.build}`);
+  const existing = (await readdir(buildRoot).catch(() => [])).find(name => name.endsWith(`-r${options.build}`)
     && name.startsWith('release-public-'));
-  const folder = options.output ?? (existing ? join(root, 'build', existing) : output);
-  const previous = await previousReleaseFolder(options.build);
+  const folder = options.output ?? (existing ? join(buildRoot, existing) : output);
+  const finalized = await previousReleaseFolders(options.build, buildRoot);
+  const [previous = null] = finalized;
+  const finalizedApps = finalized.map(folder => join(folder, 'signed-app/Blabee.app'));
+  const previousApp = options.previousApp ?? finalizedApps[0] ?? null;
+  assert.ok(!options.secondPreviousApp || options.secondPreviousApp !== previousApp,
+    `--second-previous-app is the same app as the previous app (${previousApp}); pass a different app or leave it out`);
   return {
-    ...options, folder, previous,
-    previousApp: options.previousApp ?? (previous && join(previous, 'signed-app/Blabee.app')),
+    ...options, folder, previous, previousApp,
+    // Without --second-previous-app: the newest finalized app that is not already
+    // the previous one, so the same app is never listed twice.
+    secondPreviousApp: options.secondPreviousApp ?? finalizedApps.find(app => app !== previousApp) ?? null,
     nodeRuntime: options.nodeRuntime ?? (previous && join(previous, 'claude-runtime')),
     dmgName: `Blabee-${VERSION}-arm64-r${options.build}.dmg`,
   };
+}
+
+// The previous apps end up in the signed app's compatibility list, so the build
+// lists exactly the ones preflight recorded for this release, newest first.
+export function buildStepArguments(ctx, preflight) {
+  const previousApps = [ctx.previousApp, ctx.secondPreviousApp].filter(Boolean);
+  const recorded = [preflight.previous_app, preflight.second_previous_app].filter(Boolean);
+  assert.deepEqual(previousApps, recorded, `Previous apps differ from the ones preflight recorded (${recorded.join(', ')}); `
+    + 'pass the same --previous-app and --second-previous-app, or delete step-preflight.json and run preflight again');
+  return [join(root, 'scripts/build-release-dmg.mjs'), '--build-number', String(ctx.build),
+    '--identity', ctx.identity, '--team-id', ctx.teamID,
+    '--claude-runtime-directory', join(ctx.folder, 'claude-runtime'),
+    ...previousApps.flatMap(app => ['--compatible-previous-app', app]), '--output', join(ctx.folder, ctx.dmgName)];
 }
 
 const evidencePath = (ctx, step) => join(ctx.folder, `step-${step}.json`);
@@ -169,6 +198,7 @@ const steps = {
   async preflight(ctx) {
     await mkdir(ctx.folder, { recursive: true });
     assert.ok(ctx.previousApp && await exists(ctx.previousApp), 'Previous signed app not found; pass --previous-app');
+    assert.ok(!ctx.secondPreviousApp || await exists(ctx.secondPreviousApp), 'Second previous signed app not found; check --second-previous-app');
     assert.ok(ctx.nodeRuntime && await exists(join(ctx.nodeRuntime, 'node/bin/node')), 'Node runtime not found; pass --node-runtime');
     const { stdout: status } = await execFile('git', ['status', '--porcelain', '--', '.'], { cwd: root });
     assert.equal(status.trim(), '', 'apps/blabee has uncommitted changes; commit them before a release');
@@ -176,7 +206,8 @@ const steps = {
     const installed = '/Applications/Blabee.app/Contents';
     const installedBefore = await exists(installed) ? Object.fromEntries(await Promise.all(
       ['Info.plist', 'MacOS/blabee-coordinator', '_CodeSignature/CodeResources'].map(async name => [name, await sha(join(installed, name))]))) : null;
-    return record(ctx, 'preflight', { source_commit: commit, previous_app: ctx.previousApp, node_runtime: ctx.nodeRuntime,
+    return record(ctx, 'preflight', { source_commit: commit, previous_app: ctx.previousApp,
+      second_previous_app: ctx.secondPreviousApp, node_runtime: ctx.nodeRuntime,
       release_inputs: await fingerprintReleaseInputs(root), installed_app_before: installedBefore });
   },
 
@@ -217,10 +248,7 @@ const steps = {
   async build(ctx) {
     await requireSteps(ctx, ['preflight', 'test', 'prepare', 'package']);
     await requireInputsUnchanged(ctx);
-    const args = [join(root, 'scripts/build-release-dmg.mjs'), '--build-number', String(ctx.build),
-      '--identity', ctx.identity, '--team-id', ctx.teamID,
-      '--claude-runtime-directory', join(ctx.folder, 'claude-runtime'),
-      '--compatible-previous-app', ctx.previousApp, '--output', join(ctx.folder, ctx.dmgName)];
+    const args = buildStepArguments(ctx, await readJSON(evidencePath(ctx, 'preflight')));
     const result = await run(ctx, 'build.log', process.execPath, args);
     assert.equal(result.exit_code, 0, `Build failed; see ${result.logPath}`);
     await requireInputsUnchanged(ctx);
@@ -344,7 +372,7 @@ const steps = {
 };
 
 export async function runRelease(options) {
-  const ctx = await context(options);
+  const ctx = await releaseContext(options);
   const order = options.step === 'all' ? STEPS : [options.step];
   for (const step of order) {
     if (options.step === 'all' && await exists(evidencePath(ctx, step))) continue;

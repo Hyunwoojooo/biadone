@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
-import { createReleaseTag, parseReleaseArguments, releaseTagName, runRelease } from '../../scripts/release/release.mjs';
+import { releaseDMGTesting } from '../../scripts/build-release-dmg.mjs';
+import { buildStepArguments, createReleaseTag, parseReleaseArguments, releaseContext, releaseTagName,
+  runRelease } from '../../scripts/release/release.mjs';
 
 test('release arguments require a known step and a build number', () => {
   assert.deepEqual(parseReleaseArguments(['inspect', '--build', '92']).build, 92);
@@ -21,6 +23,100 @@ for (const step of ['notarize', 'payload', 'build', 'finalize']) {
     assert.deepEqual(await readdir(output), []);
   });
 }
+
+// Release folders in a temporary build directory. `builds` maps a build number to
+// the evidence file that marks it finalized, or to null for a discarded build.
+async function previousReleases(t, builds) {
+  const buildRoot = await mkdtemp(join(tmpdir(), 'blabee-release-previous-'));
+  t.after(() => rm(buildRoot, { recursive: true, force: true }));
+  const apps = {};
+  for (const [build, evidence] of Object.entries(builds)) {
+    const folder = join(buildRoot, `release-public-20261101-r${build}`);
+    apps[build] = join(folder, 'signed-app/Blabee.app');
+    await mkdir(apps[build], { recursive: true });
+    if (evidence) await writeFile(join(folder, evidence), '{}\n');
+  }
+  return { buildRoot, apps };
+}
+const r96 = (buildRoot, ...extra) => releaseContext(parseReleaseArguments(['build', '--build', '96', ...extra]), buildRoot);
+// What the release DMG command line receives from the build step.
+const passedPreviousApps = (ctx, preflight) =>
+  releaseDMGTesting.parseCLIArguments(buildStepArguments(ctx, preflight).slice(1)).compatiblePreviousApps;
+
+test('build passes the two most recently finalized previous apps', async t => {
+  // r94 was discarded, r92 is older than the two that fit, r97 is not a previous build.
+  const { buildRoot, apps } = await previousReleases(t, { 92: 'step-finalize.json', 93: 'notarized-artifact-validation.json',
+    94: null, 95: 'step-finalize.json', 97: 'step-finalize.json' });
+  const ctx = await r96(buildRoot);
+  assert.equal(ctx.previousApp, apps[95]);
+  assert.equal(ctx.nodeRuntime, join(buildRoot, 'release-public-20261101-r95/claude-runtime'));
+  assert.deepEqual(passedPreviousApps(ctx, { previous_app: apps[95], second_previous_app: apps[93] }), [apps[95], apps[93]]);
+});
+
+test('build passes one previous app when only one finalized release exists', async t => {
+  const { buildRoot, apps } = await previousReleases(t, { 94: null, 95: 'step-finalize.json' });
+  const ctx = await r96(buildRoot);
+  assert.equal(ctx.previousApp, apps[95]);
+  assert.deepEqual(passedPreviousApps(ctx, { previous_app: apps[95], second_previous_app: null }), [apps[95]]);
+});
+
+const threeFinalized = { 93: 'step-finalize.json', 94: 'step-finalize.json', 95: 'step-finalize.json' };
+
+test('an explicit --previous-app is listed first, ahead of the newest finalized app', async t => {
+  const { buildRoot, apps } = await previousReleases(t, threeFinalized);
+  const other = join(buildRoot, 'elsewhere/Blabee.app');
+  const ctx = await r96(buildRoot, '--previous-app', other);
+  assert.deepEqual(passedPreviousApps(ctx, { previous_app: other, second_previous_app: apps[95] }), [other, apps[95]]);
+  assert.equal(ctx.nodeRuntime, join(buildRoot, 'release-public-20261101-r95/claude-runtime'));
+});
+
+test('an explicit --previous-app equal to the older finalized app lists the newest finalized app second', async t => {
+  const { buildRoot, apps } = await previousReleases(t, threeFinalized);
+  const ctx = await r96(buildRoot, '--previous-app', apps[94]);
+  assert.deepEqual(passedPreviousApps(ctx, { previous_app: apps[94], second_previous_app: apps[95] }), [apps[94], apps[95]]);
+  assert.equal(ctx.nodeRuntime, join(buildRoot, 'release-public-20261101-r95/claude-runtime'));
+});
+
+test('an explicit --second-previous-app replaces the older previous app', async t => {
+  // r94 was finalized but never published: the build before r95 that users still run is r93.
+  const { buildRoot, apps } = await previousReleases(t, threeFinalized);
+  let ctx = await r96(buildRoot, '--second-previous-app', apps[93]);
+  assert.equal(ctx.previousApp, apps[95]);
+  assert.equal(ctx.nodeRuntime, join(buildRoot, 'release-public-20261101-r95/claude-runtime'));
+  assert.deepEqual(passedPreviousApps(ctx, { previous_app: apps[95], second_previous_app: apps[93] }), [apps[95], apps[93]]);
+  // Preflight ran without the option and recorded r94: the build refuses the switch.
+  assert.throws(() => buildStepArguments(ctx, { previous_app: apps[95], second_previous_app: apps[94] }),
+    /differ from the ones preflight recorded/);
+
+  const other = join(buildRoot, 'elsewhere/Blabee.app');
+  ctx = await r96(buildRoot, '--previous-app', other, '--second-previous-app', apps[93]);
+  assert.deepEqual(passedPreviousApps(ctx, { previous_app: other, second_previous_app: apps[93] }), [other, apps[93]]);
+
+  // Preflight checks that the explicit second app exists before it records anything.
+  const output = join(buildRoot, 'output');
+  await assert.rejects(async () => runRelease(parseReleaseArguments(['preflight', '--build', '9999', '--output', output,
+    '--previous-app', apps[95], '--second-previous-app', join(buildRoot, 'missing/Blabee.app'),
+    '--node-runtime', join(buildRoot, 'missing-runtime')])), /Second previous signed app not found/);
+  assert.deepEqual(await readdir(output), []);
+});
+
+test('a --second-previous-app equal to the previous app is rejected', async t => {
+  const { buildRoot, apps } = await previousReleases(t, { 94: 'step-finalize.json', 95: 'step-finalize.json' });
+  const same = /--second-previous-app is the same app as the previous app/;
+  await assert.rejects(async () => r96(buildRoot, '--second-previous-app', apps[95]), same);
+  const other = join(buildRoot, 'elsewhere/Blabee.app');
+  await assert.rejects(async () => r96(buildRoot, '--previous-app', other, '--second-previous-app', `${other}/`), same);
+});
+
+test('build refuses previous apps that differ from the ones preflight recorded', async t => {
+  const { buildRoot, apps } = await previousReleases(t, { 94: 'step-finalize.json', 95: 'step-finalize.json' });
+  const ctx = await r96(buildRoot);
+  for (const preflight of [
+    { previous_app: apps[95], second_previous_app: null },
+    { previous_app: apps[95] }, // recorded before the second app was
+    { previous_app: join(buildRoot, 'elsewhere/Blabee.app'), second_previous_app: apps[94] },
+  ]) assert.throws(() => buildStepArguments(ctx, preflight), /differ from the ones preflight recorded/);
+});
 
 test('README release links move to the new build without touching other text', async () => {
   const { updateReadmeRelease } = await import('../../scripts/release/update-readme.mjs');
