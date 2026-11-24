@@ -766,6 +766,86 @@ struct AppInstallationTests {
         }
     }
 
+    @Test("Claude update guard accepts outstanding uses only when sessions stay open", arguments: [false, true])
+    func claudeUpdateGuardFollowsConnectionPolicy(rollback: Bool) throws {
+        let fixture = try AppInstallationFixture()
+        defer { fixture.remove() }
+        try fixture.makeLeaseReplacement()
+        let payload = try ClaudeRuntimePayloadFixture()
+        defer { payload.cleanup() }
+        let prepared = try payload.prepare(), store = payload.storeRoot
+        // One window whose launcher is still alive and one whose owner is gone.
+        let use = try ClaudeRuntimePayloadUse.begin(prepared: prepared,
+            runtimeIdentity: AppInstallationFixture.oldIdentity, storeRootURL: store)
+        var orphan: ClaudeRuntimePayloadUse? = try ClaudeRuntimePayloadUse.begin(prepared: prepared,
+            runtimeIdentity: AppInstallationFixture.oldIdentity, storeRootURL: store)
+        #expect(orphan != nil)
+        orphan = nil
+        let inUse = ClaudeRuntimePayloadUse.UpdateInspection(status: .inUse, outstandingUseCount: 2,
+            referencedRuntimeIdentities: [AppInstallationFixture.oldIdentity])
+        #expect(ClaudeRuntimePayloadUse.inspectForUpdate(storeRootURL: store) == inUse)
+
+        // Unchanged: the default and both existing policies refuse while any record exists.
+        #expect(try installationFailure { _ = try AppClaudeRuntimeUpdateGuard.acquire(storeRootURL: store) }.code == .claudeRuntimeBlocked)
+        for policy in [AppUpdateConnectionPolicy.preserve, .userConfirmedSessionClosure] {
+            let failure = try installationFailure {
+                _ = try AppClaudeRuntimeUpdateGuard.acquire(storeRootURL: store, connectionPolicy: policy)
+            }
+            #expect(failure.code == .claudeRuntimeBlocked)
+        }
+
+        // Keeping sessions open: installation proceeds with the records in place, and the
+        // admission lock is held through publication and rollback so no new launch slips in.
+        let observation = AppInstallationCheckpointRecorder()
+        let service = fixture.service(claudeInstallationGuard: {
+            try AppClaudeRuntimeUpdateGuard.acquire(storeRootURL: store, connectionPolicy: .keepSessionsOpen)
+        }, checkpoint: { phase, _ in
+            observation.record(phase)
+            #expect(throws: (any Error).self) {
+                try ClaudeRuntimePayloadUse.acquireInstallationGuard(storeRootURL: store, allowingOutstandingUses: true)
+            }
+            #expect(throws: (any Error).self) {
+                try ClaudeRuntimePayloadUse.begin(prepared: prepared,
+                    runtimeIdentity: AppInstallationFixture.sourceIdentity, storeRootURL: store)
+            }
+            if rollback && phase == .beforePublish { throw AppInstallationError(.publishFailed) }
+        })
+        let plan = try service.inspect(source: fixture.source)
+        if rollback {
+            let failure = try installationFailure { _ = try service.install(plan, replacementApproved: true) }
+            #expect(failure.code == .publishFailed)
+            #expect(observation.phases().contains(.beforeRestore))
+            #expect(try fixture.identity(at: fixture.destination) == AppInstallationFixture.oldIdentity)
+        } else {
+            _ = try service.install(plan, replacementApproved: true)
+            #expect(observation.phases().contains(.afterPublish))
+            #expect(try fixture.identity(at: fixture.destination) == AppInstallationFixture.sourceIdentity)
+        }
+        #expect(observation.phases().contains(.beforeCopy))
+        // The lock is released with the transaction; the records were neither released nor rewritten.
+        #expect(ClaudeRuntimePayloadUse.inspectForUpdate(storeRootURL: store) == inUse)
+        // The inspection above proves the lock is free again, so this refusal is about
+        // the records: the cleanup guard for runtime copies keeps requiring zero of them.
+        #expect(throws: (any Error).self) {
+            try ClaudeRuntimePayloadUse.acquireInstallationGuard(storeRootURL: store)
+        }
+
+        // Evidence that cannot be read still blocks under the new policy, with the fixed blocker.
+        let uses = store.appendingPathComponent("uses")
+        try Data().write(to: uses.appendingPathComponent(".registering-interrupted"))
+        #expect(ClaudeRuntimePayloadUse.inspect(storeRootURL: store) == .unavailable)
+        let unreadable = try installationFailure {
+            _ = try AppClaudeRuntimeUpdateGuard.acquire(storeRootURL: store, connectionPolicy: .keepSessionsOpen)
+        }
+        #expect(unreadable.code == .claudeRuntimeBlocked)
+        withExtendedLifetime(use) {}
+
+        // Signature pin for the production factory. It is only constructed here:
+        // inspecting or installing through it would touch the real /Applications.
+        _ = AppInstallationService.live(expectedSourceIdentity: AppInstallationFixture.sourceIdentity,
+            activityGuard: { _ in }, updateAdmission: nil, connectionPolicy: .keepSessionsOpen)
+    }
+
     @Test("a same-byte old executable inode swap never escapes its lease or becomes a verified rollback", arguments: [
         AppInstallationCheckpoint.beforeBackup, .afterBackup, .beforePublish, .afterPublish, .beforeRestore,
     ])

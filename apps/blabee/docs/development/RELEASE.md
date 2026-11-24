@@ -12,6 +12,8 @@ npm run release -- all --build 92
 npm run release -- preflight --build 92
 npm run release -- test --build 92
 ...
+# 호환 목록의 두 번째 이전 앱을 직접 고를 때(아래 "이전 서명 앱" 참고)
+npm run release -- all --build 96 --second-previous-app build/release-public-20261118-r93/signed-app/Blabee.app
 ```
 
 | 단계 | 하는 일 | 앞 단계 증거 없이 실행하면 |
@@ -28,7 +30,16 @@ npm run release -- test --build 92
 
 - 각 단계는 릴리스 폴더에 `step-<단계>.json`을 남긴다. 다시 실행하면 기존 기록을 덮어쓰지 않고 실패한다. 다시 하려면 해당 파일을 지운다.
 - `test` 이후 모든 단계는 입력 지문이 그대로이고 작업 트리가 깨끗한지 다시 확인한다. 그래서 provenance의 `source_commit`이 실제 빌드 소스다.
-- 이전 서명 앱과 Node 런타임은 기본값으로 가장 최근의 **마무리된** 릴리스 폴더에서 찾는다(폐기된 r90 같은 폴더는 건너뛴다). `--previous-app`, `--node-runtime`으로 지정할 수 있다.
+- **이전 서명 앱(2026-11-24부터 최대 두 개).** 빌드는 이전 서명 앱을 새 앱의 호환 목록에 넣는다. 이 목록이 업데이트 뒤에도 Blabee 카드가 이어질
+  Codex 창의 이전 빌드를 정한다([설계](../features/UPDATE_WITH_OPEN_SESSIONS_DESIGN.md)의 "릴리스 도구: 이전 빌드 두 개").
+  기본값은 번호가 낮은 **마무리된** 릴리스 폴더 가운데 가장 최근 것과 그다음 것이다(폐기된 r90 같은 폴더는 건너뛴다). 마무리된 폴더가 하나뿐이면 하나만 넣는다.
+  첫 번째는 `--previous-app`, 두 번째는 `--second-previous-app`으로 지정할 수 있다. 두 번째가 첫 번째와 같은 앱이면 거부한다.
+- **게시하지 않은 빌드가 사이에 낀 경우.** 마무리했지만 게시하지 않은 빌드도 기본값에 잡힌다. 그때는 `--second-previous-app`으로 게시된 빌드를 직접 고른다.
+  예: r96의 기본값은 r95와 r94(미게시)다. r95와 r93을 넣으려면
+  `npm run release -- all --build 96 --second-previous-app build/release-public-20261118-r93/signed-app/Blabee.app`으로 실행한다.
+  단계를 따로 실행할 때는 모든 단계에 같은 옵션을 준다.
+- `preflight`는 이전 앱 두 개의 위치를 기록하고, `build`는 이전 앱이 그 기록과 다르면 거부한다. 바꾸려면 `step-preflight.json`을 지우고 `preflight`를 다시 실행한다.
+- Node 런타임은 기본값으로 가장 최근의 **마무리된** 릴리스 폴더에서 찾는다. `--node-runtime`으로 지정할 수 있다.
 - 버전별 확인(예: r91의 Codex 0.166.0 CDHash 포함 여부)은 드라이버에 넣지 않는다. 필요하면 해당 기능의 테스트로 넣는다.
 
 ## 아직 수동인 것

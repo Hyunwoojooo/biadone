@@ -305,6 +305,187 @@ struct AppBridgeRuntimeStoreTests {
         #expect(throws: (any Error).self) { try admission.prepareForExec() }
     }
 
+    @Test("Active runtime inventory counts a half-removed generation instead of failing")
+    func inventoryCountsHalfRemovedGeneration() throws {
+        let f = try Fixture()
+        defer { f.remove() }
+        let app = try f.prepare()
+        // A second, intact generation that a connected session is still running.
+        let other = "sha256:" + String(repeating: "b", count: 64)
+        let otherApp = try AppBridgeRuntimeStore.prepare(sourceURL: f.source, storeRootURL: f.store, expectedIdentity: other) { app in
+            f.validate(app) == nil ? nil : other
+        }
+        let validate: (URL) -> String? = { app in
+            guard f.validate(app) != nil else { return nil }
+            return app.path == otherApp.path ? other : f.identity
+        }
+        let runtime = try AppRuntimeUseLease.acquire(
+            executableURL: otherApp.appendingPathComponent(AppRuntimeUseLease.executablePath), use: .runtime)
+        defer { withExtendedLifetime(runtime) {} }
+        #expect(try AppBridgeRuntimeStore.activeRuntimeInventory(storeRootURL: f.store, validator: validate)
+            == .init(activeIdentities: [other], unverifiedEntryCount: 0))
+
+        try halfRemove(generation: f.generation)
+        #expect(try AppBridgeRuntimeStore.activeRuntimeInventory(storeRootURL: f.store, validator: validate)
+            == .init(activeIdentities: [other], unverifiedEntryCount: 1))
+        // Counting is not repair: what was left of the generation stays as it was.
+        #expect(FileManager.default.fileExists(atPath: app.appendingPathComponent(AppRuntimeUseLease.executablePath).path))
+        #expect(!FileManager.default.fileExists(atPath: app.appendingPathComponent("Contents/Resources/payload.txt").path))
+        #expect(try metadata(f.generation).st_mode & 0o7777 == 0o700)
+
+        // Only the keep-sessions-open preflight gets past this store; the two existing policies defer as before.
+        try storeReadiness(f, policy: .keepSessionsOpen, validator: validate)
+        for policy in [AppUpdateConnectionPolicy.preserve, .userConfirmedSessionClosure] {
+            #expect(throws: AppUpdateTransitionError.unverified) { try storeReadiness(f, policy: policy, validator: validate) }
+        }
+    }
+
+    @Test("Active runtime inventory counts an unverifiable staging entry")
+    func inventoryCountsUnverifiableStage() throws {
+        let f = try Fixture()
+        defer { f.remove() }
+        #expect(throws: (any Error).self) {
+            try AppBridgeRuntimeStore.prepare(sourceURL: f.source, storeRootURL: f.store, expectedIdentity: f.identity) { app in
+                app.path == f.source.path ? f.identity : nil
+            }
+        }
+        let stageName = try #require(FileManager.default.contentsOfDirectory(atPath: f.store.path).first { $0.hasPrefix(".staging-") })
+        let stage = f.store.appendingPathComponent(stageName)
+        let executable = stage.appendingPathComponent("Blabee.app").appendingPathComponent(AppRuntimeUseLease.executablePath)
+        // A recognized unpublished stage is neither active nor unverified.
+        #expect(try AppBridgeRuntimeStore.activeRuntimeInventory(storeRootURL: f.store, validator: f.validate)
+            == .init(activeIdentities: [], unverifiedEntryCount: 0))
+        // A native user of the staged executable is still "busy", never a skipped entry.
+        var runtime: AppRuntimeUseLease? = try .acquire(executableURL: executable, use: .runtime)
+        #expect(errorCode { try AppBridgeRuntimeStore.activeRuntimeInventory(storeRootURL: f.store, validator: f.validate) }
+            == "app_bridge_runtime_store_busy")
+        let keepingBusy = transitionError { try storeReadiness(f, policy: .keepSessionsOpen, validator: f.validate) }
+        let preserveBusy = transitionError { try storeReadiness(f, policy: .preserve, validator: f.validate) }
+        #expect(keepingBusy != nil && keepingBusy == preserveBusy)
+        withExtendedLifetime(runtime) {}
+        runtime = nil
+
+        let origin = stage.appendingPathComponent(".staging-origin")
+        #expect(chmod(origin.path, 0o600) == 0)
+        try Data("unknown origin".utf8).write(to: origin)
+        #expect(chmod(origin.path, 0o400) == 0)
+        #expect(errorCode { try AppBridgeRuntimeStore.activeRuntimeIdentities(storeRootURL: f.store, validator: f.validate) }
+            == "app_bridge_runtime_staging_unverified")
+        #expect(try AppBridgeRuntimeStore.activeRuntimeInventory(storeRootURL: f.store, validator: f.validate)
+            == .init(activeIdentities: [], unverifiedEntryCount: 1))
+        #expect(FileManager.default.fileExists(atPath: executable.path))
+        #expect(try Data(contentsOf: origin) == Data("unknown origin".utf8))
+
+        try storeReadiness(f, policy: .keepSessionsOpen, validator: f.validate)
+        for policy in [AppUpdateConnectionPolicy.preserve, .userConfirmedSessionClosure] {
+            guard case .reconnect = transitionError({ try storeReadiness(f, policy: policy, validator: f.validate) }) else {
+                Issue.record("An unverified stage must keep stopping \(policy)")
+                continue
+            }
+        }
+    }
+
+    @Test("Active runtime inventory still fails on a store-level verification error")
+    func inventoryFailsOnStoreLevelErrors() throws {
+        // A name that is not a generation is a property of the store, not one skippable entry.
+        let unknown = try Fixture()
+        defer { unknown.remove() }
+        _ = try unknown.prepare()
+        try halfRemove(generation: unknown.generation)
+        #expect(try AppBridgeRuntimeStore.activeRuntimeInventory(storeRootURL: unknown.store, validator: unknown.validate)
+            == .init(activeIdentities: [], unverifiedEntryCount: 1))
+        try FileManager.default.createDirectory(at: unknown.store.appendingPathComponent("unknown-owner"),
+            withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        #expect(errorCode { try AppBridgeRuntimeStore.activeRuntimeInventory(storeRootURL: unknown.store, validator: unknown.validate) }
+            == "app_bridge_runtime_store_unverified")
+        #expect(transitionError { try storeReadiness(unknown, policy: .keepSessionsOpen, validator: unknown.validate) } == .unverified)
+
+        // The store folder itself is not private.
+        let shared = try Fixture()
+        defer { shared.remove() }
+        _ = try shared.prepare()
+        #expect(chmod(shared.store.path, 0o755) == 0)
+        #expect(errorCode { try AppBridgeRuntimeStore.activeRuntimeInventory(storeRootURL: shared.store, validator: shared.validate) }
+            == "app_bridge_runtime_store_unverified")
+        #expect(transitionError { try storeReadiness(shared, policy: .keepSessionsOpen, validator: shared.validate) } == .unverified)
+
+        // The admission lock is replaced while one generation is being checked. That check
+        // fails, but the failure belongs to the store and must not be counted as an entry.
+        let replaced = try Fixture()
+        defer { replaced.remove() }
+        _ = try replaced.prepare()
+        let lockURL = replaced.store.appendingPathComponent(AppBridgeRuntimeStore.admissionFileName)
+        var swapped = false
+        let replacedCode = errorCode {
+            try AppBridgeRuntimeStore.activeRuntimeInventory(storeRootURL: replaced.store) { app in
+                if !swapped {
+                    swapped = true
+                    try? FileManager.default.moveItem(at: lockURL, to: replaced.root.appendingPathComponent("old-lock"))
+                    _ = FileManager.default.createFile(atPath: lockURL.path, contents: Data(), attributes: [.posixPermissions: 0o600])
+                }
+                return replaced.validate(app)
+            }
+        }
+        #expect(swapped)
+        #expect(replacedCode == "app_bridge_runtime_store_unverified")
+
+        // A connection that is still starting holds the store: busy, for every policy.
+        let starting = try Fixture()
+        defer { starting.remove() }
+        let app = try starting.prepare()
+        let admission = try AppBridgeRuntimeStore.acquireRuntimeAdmission(appURL: app, storeRootURL: starting.store,
+            expectedIdentity: starting.identity, validator: starting.validate)
+        #expect(errorCode { try AppBridgeRuntimeStore.activeRuntimeInventory(storeRootURL: starting.store, validator: starting.validate) }
+            == "app_bridge_runtime_store_busy")
+        guard case .waiting = transitionError({ try storeReadiness(starting, policy: .keepSessionsOpen, validator: starting.validate) }) else {
+            Issue.record("A starting connection must make the keep-sessions-open preflight wait")
+            return
+        }
+        withExtendedLifetime(admission) {}
+    }
+
+    @Test("Active runtime identities still fails on a half-removed generation")
+    func strictListingRejectsHalfRemovedGeneration() throws {
+        let f = try Fixture()
+        defer { f.remove() }
+        let app = try f.prepare()
+        #expect(try AppBridgeRuntimeStore.activeRuntimeIdentities(storeRootURL: f.store, validator: f.validate).isEmpty)
+        try halfRemove(generation: f.generation)
+        #expect(errorCode { try AppBridgeRuntimeStore.activeRuntimeIdentities(storeRootURL: f.store, validator: f.validate) }
+            == "app_bridge_runtime_store_unverified")
+        #expect(FileManager.default.fileExists(atPath: app.appendingPathComponent(AppRuntimeUseLease.executablePath).path))
+    }
+
+    /// Leaves a generation the way an interrupted `collectUnused` does: the
+    /// folders it reached are writable again and part of the bundle is gone.
+    private func halfRemove(generation: URL) throws {
+        let resources = generation.appendingPathComponent("Blabee.app/Contents/Resources")
+        for directory in [generation, generation.appendingPathComponent("Blabee.app"),
+                          generation.appendingPathComponent("Blabee.app/Contents"), resources] {
+            guard chmod(directory.path, 0o700) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        }
+        guard unlink(resources.appendingPathComponent("payload.txt").path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+    }
+
+    /// The runtime-store step of the update preflight, bound to this fixture's store.
+    private func storeReadiness(_ f: Fixture, policy: AppUpdateConnectionPolicy, validator: (URL) -> String?) throws {
+        try AppUpdateTransitionPreflight.requireRuntimeStoreReady(
+            candidate: .init(runtimeIdentity: f.identity, compatiblePreviousRuntimes: []), policy: policy,
+            activeIdentities: { try AppBridgeRuntimeStore.activeRuntimeIdentities(storeRootURL: f.store, validator: validator) },
+            inventory: { try AppBridgeRuntimeStore.activeRuntimeInventory(storeRootURL: f.store, validator: validator) })
+    }
+
+    private func errorCode(_ operation: () throws -> Any) -> String? {
+        do { _ = try operation(); return nil }
+        catch let error as CoordinatorError { return error.code }
+        catch { return String(describing: error) }
+    }
+
+    private func transitionError(_ operation: () throws -> Void) -> AppUpdateTransitionError? {
+        do { try operation(); return nil }
+        catch { return error as? AppUpdateTransitionError }
+    }
+
     private func metadata(_ url: URL) throws -> stat {
         var value = stat()
         guard lstat(url.path, &value) == 0 else { throw CocoaError(.fileReadUnknown) }

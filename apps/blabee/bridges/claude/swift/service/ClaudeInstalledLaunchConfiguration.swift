@@ -198,6 +198,17 @@ enum ClaudeInstalledLaunchConfiguration {
         return URL(fileURLWithPath: path)
     }
 
+    /// Printed once when this launch stops serving Blabee. A different
+    /// installed build means an app update replaced this launcher's service.
+    /// The launcher cannot enroll with another build, so only a reopened
+    /// window reconnects. An unknown installed build keeps the plain notice.
+    static func disconnectNotice(ownRuntimeIdentity: String, installedRuntimeIdentity: String?) -> String {
+        guard let installedRuntimeIdentity, installedRuntimeIdentity != ownRuntimeIdentity else {
+            return PetL10n.text("The Blabee connection ended. You can continue working in Claude.\n", korean: "Blabee 연결이 종료됐습니다. Claude 작업은 계속 사용할 수 있습니다.\n")
+        }
+        return PetL10n.text("Blabee was updated. You can keep using this conversation. Reopen this window to reconnect Blabee.\n", korean: "Blabee가 업데이트됐습니다. 이 대화는 그대로 쓸 수 있습니다. 창을 다시 열면 Blabee에 다시 연결됩니다.\n")
+    }
+
     static func failure(_ suffix: String) -> CoordinatorError { CoordinatorError("claude_installed_" + suffix) }
 }
 

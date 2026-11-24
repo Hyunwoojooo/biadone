@@ -330,6 +330,281 @@ struct AppUpdateAdmissionTests {
         }
     }
 
+    @Test("Keeping sessions open ignores outstanding Claude use records")
+    func keepSessionsOpenIgnoresClaudeUses() throws {
+        let identity = "sha256:" + String(repeating: "b", count: 64)
+        let inUse = ClaudeRuntimePayloadUse.UpdateInspection(status: .inUse, outstandingUseCount: 13,
+                                                             referencedRuntimeIdentities: [identity])
+        var calls: [String] = []
+        let observed = try AppUpdateTransitionPreflight.recoverAndRequireClaudeReadable(recover: {
+            calls.append("recover"); return 2
+        }, inspect: { calls.append("inspect"); return inUse })
+        // Prior-boot recovery still runs first, and the count reaches the caller for display.
+        #expect(calls == ["recover", "inspect"])
+        #expect(observed == inUse)
+        let clear = ClaudeRuntimePayloadUse.UpdateInspection(status: .clear, outstandingUseCount: 0,
+                                                             referencedRuntimeIdentities: [])
+        #expect(try AppUpdateTransitionPreflight.recoverAndRequireClaudeReadable(recover: { 0 }, inspect: { clear }) == clear)
+        // The same evidence keeps blocking the two existing policies.
+        #expect(throws: AppUpdateTransitionError.self) {
+            try AppUpdateTransitionPreflight.recoverAndRequireClaudeReady(recover: { 0 }, inspect: { inUse })
+        }
+
+        // Real records in an isolated store: two connected windows, one of them orphaned.
+        let fixture = try ClaudeRuntimePayloadFixture()
+        defer { fixture.cleanup() }
+        let store = fixture.storeRoot
+        let prepared = try fixture.prepare()
+        let owner = try ClaudeRuntimePayloadUse.begin(prepared: prepared, runtimeIdentity: identity, storeRootURL: store)
+        var orphan: ClaudeRuntimePayloadUse? = try ClaudeRuntimePayloadUse.begin(prepared: prepared,
+            runtimeIdentity: identity, storeRootURL: store)
+        #expect(orphan != nil)
+        orphan = nil
+        let live = try AppUpdateTransitionPreflight.recoverAndRequireClaudeReadable(
+            recover: { try ClaudeRuntimePayloadUse.recoverAfterRestart(storeRootURL: store) },
+            inspect: { ClaudeRuntimePayloadUse.inspectForUpdate(storeRootURL: store) })
+        #expect(live == .init(status: .inUse, outstandingUseCount: 2, referencedRuntimeIdentities: [identity]))
+        // Reading for the update releases nothing.
+        #expect(try FileManager.default.contentsOfDirectory(atPath: store.appendingPathComponent("uses").path).count == 2)
+        try owner.complete()
+    }
+
+    @Test("Keeping sessions open still defers when Claude use evidence is unreadable")
+    func keepSessionsOpenDefersOnUnreadableClaudeEvidence() throws {
+        let unavailable = ClaudeRuntimePayloadUse.UpdateInspection(status: .unavailable, outstandingUseCount: nil,
+                                                                   referencedRuntimeIdentities: [])
+        #expect(throws: AppUpdateTransitionError.unverified) {
+            _ = try AppUpdateTransitionPreflight.recoverAndRequireClaudeReadable(recover: { 0 }, inspect: { unavailable })
+        }
+        // A failed recovery never falls through to an apparently readable inspection.
+        var inspected = false
+        #expect(throws: AppUpdateTransitionError.unverified) {
+            _ = try AppUpdateTransitionPreflight.recoverAndRequireClaudeReadable(recover: {
+                throw CoordinatorError("claude_runtime_unavailable")
+            }, inspect: {
+                inspected = true
+                return .init(status: .inUse, outstandingUseCount: 1, referencedRuntimeIdentities: [])
+            })
+        }
+        #expect(!inspected)
+        // A reply that contradicts itself is not a count either.
+        for contradictory in [
+            ClaudeRuntimePayloadUse.UpdateInspection(status: .clear, outstandingUseCount: 1, referencedRuntimeIdentities: []),
+            .init(status: .clear, outstandingUseCount: nil, referencedRuntimeIdentities: []),
+            .init(status: .inUse, outstandingUseCount: nil, referencedRuntimeIdentities: []),
+            .init(status: .inUse, outstandingUseCount: 0, referencedRuntimeIdentities: []),
+        ] {
+            #expect(throws: AppUpdateTransitionError.unverified) {
+                _ = try AppUpdateTransitionPreflight.recoverAndRequireClaudeReadable(recover: { 0 }, inspect: { contradictory })
+            }
+        }
+
+        // A real record that can no longer be read, with and without a working recovery step.
+        let fixture = try ClaudeRuntimePayloadFixture()
+        defer { fixture.cleanup() }
+        let store = fixture.storeRoot
+        let identity = "sha256:" + String(repeating: "b", count: 64)
+        _ = try ClaudeRuntimePayloadUse.begin(prepared: fixture.prepare(), runtimeIdentity: identity, storeRootURL: store)
+        let uses = store.appendingPathComponent("uses")
+        let name = try #require(FileManager.default.contentsOfDirectory(atPath: uses.path).first)
+        try Data("{}".utf8).write(to: uses.appendingPathComponent(name))
+        #expect(throws: AppUpdateTransitionError.unverified) {
+            _ = try AppUpdateTransitionPreflight.recoverAndRequireClaudeReadable(
+                recover: { try ClaudeRuntimePayloadUse.recoverAfterRestart(storeRootURL: store) },
+                inspect: { ClaudeRuntimePayloadUse.inspectForUpdate(storeRootURL: store) })
+        }
+        #expect(throws: AppUpdateTransitionError.unverified) {
+            _ = try AppUpdateTransitionPreflight.recoverAndRequireClaudeReadable(
+                recover: { 0 }, inspect: { ClaudeRuntimePayloadUse.inspectForUpdate(storeRootURL: store) })
+        }
+        #expect(FileManager.default.fileExists(atPath: uses.appendingPathComponent(name).path))
+    }
+
+    @Test("Keeping sessions open does not block on active runtimes, compatible or not")
+    func keepSessionsOpenAllowsActiveRuntimes() throws {
+        let current = "sha256:" + String(repeating: "a", count: 64)
+        let old = "sha256:" + String(repeating: "b", count: 64)
+        let other = "sha256:" + String(repeating: "c", count: 64)
+        let candidate = OperationalRuntimeIdentitySnapshot(runtimeIdentity: current,
+            compatiblePreviousRuntimes: [.init(runtimeIdentity: old,
+                allowedRequestTypes: ["emit_decision", "session_start", "stop", "user_prompt_submit"])])
+        let activeSets: [Set<String>] = [[], [current], [old], [other], [current, old, other]]
+        for active in activeSets {
+            try AppUpdateTransitionPreflight.requireRuntimeConnections(candidate: candidate,
+                activeIdentities: active, policy: .keepSessionsOpen)
+            for unverified in [0, 3] {
+                // Under this policy only the inventory is read, and nothing it returns blocks.
+                try AppUpdateTransitionPreflight.requireRuntimeStoreReady(candidate: candidate, policy: .keepSessionsOpen,
+                    activeIdentities: {
+                        Issue.record("Keeping sessions open must read the inventory, not the strict listing")
+                        return []
+                    }, inventory: { .init(activeIdentities: active, unverifiedEntryCount: unverified) })
+            }
+        }
+        // The two existing policies still refuse the same connections.
+        #expect(throws: AppUpdateTransitionError.self) {
+            try AppUpdateTransitionPreflight.requireRuntimeConnections(candidate: candidate,
+                activeIdentities: [other], policy: .preserve)
+        }
+        #expect(throws: AppUpdateTransitionError.self) {
+            try AppUpdateTransitionPreflight.requireRuntimeConnections(candidate: candidate,
+                activeIdentities: [old], policy: .userConfirmedSessionClosure)
+        }
+        for policy in [AppUpdateConnectionPolicy.preserve, .userConfirmedSessionClosure] {
+            #expect(throws: AppUpdateTransitionError.self) {
+                try AppUpdateTransitionPreflight.requireRuntimeStoreReady(candidate: candidate, policy: policy,
+                    activeIdentities: { [other] }, inventory: {
+                        Issue.record("The existing policies must keep using the strict listing")
+                        return .init(activeIdentities: [], unverifiedEntryCount: 0)
+                    })
+            }
+        }
+    }
+
+    @Test("Keeping sessions open waits for a starting runtime store and defers on a store-level failure")
+    func keepSessionsOpenRuntimeStoreFailures() throws {
+        let candidate = OperationalRuntimeIdentitySnapshot(
+            runtimeIdentity: "sha256:" + String(repeating: "a", count: 64), compatiblePreviousRuntimes: [])
+        func failure(_ policy: AppUpdateConnectionPolicy, _ code: String) -> AppUpdateTransitionError? {
+            do {
+                try AppUpdateTransitionPreflight.requireRuntimeStoreReady(candidate: candidate, policy: policy,
+                    activeIdentities: { throw CoordinatorError(code) }, inventory: { throw CoordinatorError(code) })
+                return nil
+            } catch { return error as? AppUpdateTransitionError }
+        }
+        // Busy keeps the wording and the retry behaviour the other policies already have.
+        let busy = try #require(failure(.keepSessionsOpen, "app_bridge_runtime_store_busy"))
+        guard case .waiting = busy else {
+            Issue.record("A starting connection must be a wait, got \(busy)")
+            return
+        }
+        #expect(AppUpdateTransitionPreflight.isTransient(busy))
+        #expect(busy == failure(.preserve, "app_bridge_runtime_store_busy"))
+        #expect(busy == failure(.userConfirmedSessionClosure, "app_bridge_runtime_store_busy"))
+        // Whatever else the inventory cannot establish postpones the update.
+        for code in ["app_bridge_runtime_store_unverified", "app_bridge_runtime_staging_unverified", "anything_else"] {
+            #expect(failure(.keepSessionsOpen, code) == .unverified)
+        }
+        #expect(throws: AppUpdateTransitionError.unverified) {
+            try AppUpdateTransitionPreflight.requireRuntimeStoreReady(candidate: candidate, policy: .keepSessionsOpen,
+                activeIdentities: { [] }, inventory: { throw CocoaError(.fileReadUnknown) })
+        }
+        // Unchanged mapping for the existing policies.
+        for policy in [AppUpdateConnectionPolicy.preserve, .userConfirmedSessionClosure] {
+            #expect(failure(policy, "app_bridge_runtime_store_unverified") == .unverified)
+            guard case .reconnect = failure(policy, "app_bridge_runtime_staging_unverified") else {
+                Issue.record("An unverified stage must stay a reconnect request for \(policy)")
+                continue
+            }
+        }
+    }
+
+    @Test("Keeping sessions open still waits for a live managed Codex session")
+    func keepSessionsOpenWaitsForManagedCodex() {
+        let keeping = AppUpdateTransitionPreflight.liveManagedCodexSessionError(policy: .keepSessionsOpen)
+        guard case .waiting = keeping else {
+            Issue.record("A live managed Codex host must be a wait, got \(keeping)")
+            return
+        }
+        #expect(AppUpdateTransitionPreflight.isTransient(keeping))
+        #expect(keeping == AppUpdateTransitionPreflight.liveManagedCodexSessionError(policy: .userConfirmedSessionClosure))
+        guard case .reconnect = AppUpdateTransitionPreflight.liveManagedCodexSessionError(policy: .preserve) else {
+            Issue.record("The preserve policy must keep asking for a reconnect")
+            return
+        }
+    }
+
+    @Test("Keeping sessions open still waits for pending approvals, deliveries, queued actions, cards and reconciliation")
+    func keepSessionsOpenWaitsForPendingWork() throws {
+        for counter in ["pending_approvals", "pending_deliveries", "pending_cards", "pending_queued_actions",
+                        "pending_reconciliation", "pending_claim_responses"] {
+            for promptContexts in [0, 4] {
+                let pending = try readiness([counter: 1, "pending_prompt_contexts": promptContexts])
+                func failure(_ policy: AppUpdateConnectionPolicy) -> AppUpdateTransitionError? {
+                    do { try pending.requireReady(policy: policy); return nil }
+                    catch { return error as? AppUpdateTransitionError }
+                }
+                let keeping = try #require(failure(.keepSessionsOpen))
+                guard case .waiting = keeping else {
+                    Issue.record("\(counter) must be a wait, got \(keeping)")
+                    continue
+                }
+                // A wait is retried without a deadline while the user acts on it,
+                // and the wording is the one the closure policy already shows.
+                #expect(AppUpdateTransitionPreflight.isTransient(keeping))
+                #expect(keeping == failure(.userConfirmedSessionClosure))
+            }
+        }
+        // The policy never relaxes parsing or turns a contradictory reply into authority.
+        var contradictory = statusObject(["pending_cards": 1])
+        contradictory["ready"] = true
+        #expect(throws: AppUpdateTransitionError.unverified) {
+            try AppUpdateServiceReadiness.parse(JSONSerialization.data(withJSONObject: contradictory))
+                .requireReady(policy: .keepSessionsOpen)
+        }
+    }
+
+    @Test("Keeping sessions open ignores in-flight Codex prompts")
+    func keepSessionsOpenIgnoresPromptContexts() throws {
+        for count in [1, 13] {
+            let promptOnly = try readiness(["pending_prompt_contexts": count])
+            #expect(!promptOnly.ready)
+            try promptOnly.requireReady(policy: .keepSessionsOpen)
+            // Unchanged: preserve waits on the turn, confirmed closure does not.
+            #expect(throws: AppUpdateTransitionError.self) { try promptOnly.requireReady() }
+            try promptOnly.requireReady(policy: .userConfirmedSessionClosure)
+        }
+        try readiness([:]).requireReady(policy: .keepSessionsOpen)
+    }
+
+    @Test("Open-session summary counts Claude connections and flags non-allowlisted or unverified runtimes")
+    func openSessionSummary() throws {
+        let current = "sha256:" + String(repeating: "a", count: 64)
+        let old = "sha256:" + String(repeating: "b", count: 64)
+        let partial = "sha256:" + String(repeating: "c", count: 64)
+        let unlisted = "sha256:" + String(repeating: "d", count: 64)
+        let candidate = OperationalRuntimeIdentitySnapshot(runtimeIdentity: current, compatiblePreviousRuntimes: [
+            .init(runtimeIdentity: old, allowedRequestTypes: ["emit_decision", "session_start", "stop", "user_prompt_submit"]),
+            .init(runtimeIdentity: partial, allowedRequestTypes: ["emit_decision", "session_start", "stop"]),
+        ])
+        func summary(claude: Int?, active: Set<String>, unverified: Int = 0) -> AppUpdateOpenSessionSummary {
+            AppUpdateTransitionPreflight.openSessionSummary(candidate: candidate,
+                claude: .init(status: claude == 0 ? .clear : .inUse, outstandingUseCount: claude,
+                              referencedRuntimeIdentities: []),
+                inventory: .init(activeIdentities: active, unverifiedEntryCount: unverified))
+        }
+        #expect(summary(claude: 0, active: []) == .init(claudeConnectionCount: 0, mayNeedReopenForCodex: false))
+        #expect(summary(claude: 13, active: [current, old]) == .init(claudeConnectionCount: 13, mayNeedReopenForCodex: false))
+        #expect(summary(claude: nil, active: []).claudeConnectionCount == 0)
+        // Not listed by the new app, or listed without all four long-lived request types.
+        #expect(summary(claude: 0, active: [unlisted]) == .init(claudeConnectionCount: 0, mayNeedReopenForCodex: true))
+        #expect(summary(claude: 2, active: [current, old, partial]) == .init(claudeConnectionCount: 2, mayNeedReopenForCodex: true))
+        // An entry that could not be verified may be such a runtime, so it is flagged too.
+        #expect(summary(claude: 0, active: [], unverified: 1).mayNeedReopenForCodex)
+        #expect(summary(claude: 0, active: [current, old], unverified: 2).mayNeedReopenForCodex)
+
+        // The live variant refuses a candidate it cannot identify before it reads any store.
+        let f = try Fixture(); defer { f.remove() }
+        #expect(throws: AppUpdateTransitionError.unverified) {
+            _ = try AppUpdateTransitionPreflight.openSessionSummary(
+                candidateApplicationURL: f.root.appendingPathComponent("Missing.app"))
+        }
+    }
+
+    private func statusObject(_ counts: [String: Int]) -> [String: Any] {
+        var object: [String: Any] = ["schema_version": "1.0", "kind": "blabee_update_status",
+            "pending_approvals": 0, "pending_deliveries": 0, "pending_cards": 0, "pending_queued_actions": 0,
+            "pending_reconciliation": 0, "pending_claim_responses": 0, "pending_prompt_contexts": 0,
+            "service_pid": 123, "service_parent_pid": 122]
+        for (key, value) in counts { object[key] = value }
+        object["ready"] = counts.values.allSatisfy { $0 == 0 }
+        return object
+    }
+
+    private func readiness(_ counts: [String: Int]) throws -> AppUpdateServiceReadiness {
+        try AppUpdateServiceReadiness.parse(JSONSerialization.data(withJSONObject: statusObject(counts)))
+    }
+
     private actor ConcurrentStart {
         let participants: Int
         var waiting: [CheckedContinuation<Void, Never>] = []

@@ -429,6 +429,174 @@ func appInstallationReadinessBlocksBeforeCopy() async throws {
     #expect(!model.canConfirmLegacyQuit)
 }
 
+@Test("The DMG installer waits with the keep-sessions-open policy and shows the same notes", .petLanguage(.korean))
+@MainActor
+func appInstallationKeepsSessionsOpen() async throws {
+    let fixture = try InstallationFlowFixture(existingBuild: "18")
+    defer { fixture.remove() }
+    let service = fixture.service, source = fixture.source
+    let summary = AppUpdateOpenSessionSummary(claudeConnectionCount: 13, mayNeedReopenForCodex: true)
+    let inspection = InstallationOpenSessionProbe(result: summary)
+    let installs = InstallationFlowCounter()
+    var waits: [(candidate: URL, policy: AppUpdateConnectionPolicy)] = []
+    var waitNotes: [[String]] = []
+    var model: AppInstallationViewModel?
+    let installer = AppInstallationViewModel(sourceURL: source, inspect: { try service.inspect(source: source) },
+        install: { plan, approved, legacy in
+            installs.increment()
+            return try service.install(plan, replacementApproved: approved, legacyQuitConfirmed: legacy)
+        }, openInstalled: { _, _ in },
+        // The production waiter, with only the live preflight replaced.
+        safePointWaiter: AppInstallationViewModel.liveSafePointWaiter(requireReady: { candidate, policy in
+            waits.append((candidate, policy))
+            waitNotes.append(model?.openSessionNotes ?? [])
+        }),
+        inspectOpenSessions: { await inspection.inspect($0) })
+    model = installer
+    #expect(AppInstallationViewModel.connectionPolicy == .keepSessionsOpen)
+    #expect(installer.openSessionNotes.isEmpty)
+
+    await installer.refresh()
+    try await installationFlowWaitUntil { inspection.isWaiting }
+    // The replacement is offered at once; the base line needs no answer.
+    #expect(installer.phase == .ready && installer.canPerformPrimary)
+    #expect(installer.openSessionNotes == ["열려 있는 세션은 닫지 않아도 됩니다."])
+    inspection.release()
+    try await installationFlowWaitUntil { installer.openSessionSummary == summary }
+    let notes = PetAppUpdatePresentation.openSessionNotes(summary)
+    #expect(notes.count == 3 && installer.openSessionNotes == notes)
+
+    await installer.performPrimary()
+    #expect(installer.showsReplacementConfirmation && waits.isEmpty)
+    await installer.confirmReplacement()
+    #expect(waits.map(\.policy) == [.keepSessionsOpen] && waits.map(\.candidate) == [source])
+    #expect(waitNotes == [notes])
+    #expect(installs.value == 1 && installer.phase == .launched)
+    // Asked once for the inspected replacement, never polled, and not shown after it.
+    #expect(inspection.candidates == [source])
+    #expect(installer.openSessionNotes.isEmpty)
+}
+
+@Test("The DMG installer shows open-session notes only for a replacement and survives a failed inspection",
+      .petLanguage(.korean), arguments: [String?.none, "19", "18"])
+@MainActor
+func appInstallationOpenSessionNotesScope(existingBuild: String?) async throws {
+    let fixture = try InstallationFlowFixture(existingBuild: existingBuild)
+    defer { fixture.remove() }
+    let service = fixture.service, source = fixture.source
+    let inspection = InstallationOpenSessionProbe(result: nil, released: true)
+    let model = AppInstallationViewModel(sourceURL: source, inspect: { try service.inspect(source: source) },
+        install: { _, _, _ in Issue.record("Inspection must not install"); throw AppInstallationError(.copyFailed) },
+        openInstalled: { _, _ in Issue.record("Inspection must not launch") },
+        inspectOpenSessions: { await inspection.inspect($0) })
+    await model.refresh()
+    for _ in 0..<20 { await Task.yield() }
+    if existingBuild == "18" {
+        // No summary could be read: the installer still says what it knows.
+        #expect(inspection.candidates == [source] && model.openSessionSummary == nil)
+        #expect(model.openSessionNotes == PetAppUpdatePresentation.openSessionNotes(nil))
+        await model.refresh()
+        for _ in 0..<20 { await Task.yield() }
+        #expect(inspection.candidates == [source, source])
+    } else {
+        // Nothing is replaced on a first install or when the same build is opened.
+        #expect(inspection.candidates.isEmpty && model.openSessionNotes.isEmpty)
+    }
+    #expect(model.phase == .ready)
+}
+
+@Test("Installer guidance no longer asks to close terminal Codex or Claude sessions", .petLanguage(.korean))
+@MainActor
+func appInstallationGuidanceKeepsSessionsOpen() async throws {
+    #expect(AppInstallationError(.destinationActive).userMessage
+        == "Blabee 앱이나 설치된 Blabee 파일을 쓰는 프로세스가 실행 중입니다. Blabee를 종료하고 다시 설치해 주세요. "
+        + "Pet에서 연 Codex 관리 세션이 있으면 그것도 종료해 주세요. 터미널에서 연 Codex·Claude 세션은 닫지 않아도 됩니다.")
+    #expect(AppInstallationError(.activityInspectionIncomplete).userMessage
+        == "macOS가 일부 프로세스의 실행 파일을 확인하지 못했습니다. Blabee가 실행 중이라는 뜻은 아닙니다. "
+        + "Blabee 앱을 종료했다면 ‘종료 확인 후 교체’를 선택할 수 있습니다.")
+    #expect(AppInstallationError(.claudeRuntimeBlocked).userMessage
+        == "Claude 연결 기록을 확인하지 못했거나 Claude 연결이 시작되는 중입니다. 잠시 뒤 다시 시도해 주세요. "
+        + "계속되면 Mac을 재시작한 뒤 다시 시도해 주세요.")
+
+    let fixture = try InstallationFlowFixture(existingBuild: "18")
+    defer { fixture.remove() }
+    let service = fixture.service, source = fixture.source
+    let model = AppInstallationViewModel(sourceURL: source, inspect: { try service.inspect(source: source) },
+        install: { _, _, _ in throw AppInstallationError(.activityInspectionIncomplete) },
+        openInstalled: { _, _ in Issue.record("A failed installation must not launch") })
+    await model.refresh()
+    await model.performPrimary()
+    await model.confirmReplacement()
+    // The recovery for incomplete process inspection stays, and asks only about Blabee itself.
+    #expect(model.canConfirmLegacyQuit)
+    await model.prepareLegacyReplacement()
+    #expect(model.showsLegacyQuitConfirmation)
+    for language in PetUILanguage.allCases {
+        PetL10n.$languageOverride.withValue(language) {
+            let wording = [model.legacyReplacementExplanation, model.legacyQuitConfirmationTitle,
+                           model.finderRecoveryInstructions, model.replacementExplanation,
+                           AppInstallationError(.destinationActive).userMessage,
+                           AppInstallationError(.activityInspectionIncomplete).userMessage,
+                           AppInstallationError(.claudeRuntimeBlocked).userMessage].joined(separator: "\n")
+            for phrase in ["연결된 Codex 세션", "연결된 Claude 세션", "connected Codex sessions",
+                           "connected Claude sessions"] {
+                #expect(!wording.contains(phrase), "\(language): \(phrase)")
+            }
+            #expect(model.legacyQuitConfirmationTitle.contains("Blabee"))
+        }
+    }
+}
+
+@Test("The DMG installer does not offer connection recovery while sessions stay open", .petLanguage(.korean))
+@MainActor
+func appInstallationDoesNotOfferConnectionRecovery() async throws {
+    let fixture = try InstallationFlowFixture(existingBuild: "18")
+    defer { fixture.remove() }
+    let service = fixture.service, source = fixture.source
+    var recoveryCalls = 0
+    var offeredWhileWaiting: Bool?
+    var model: AppInstallationViewModel?
+    let installer = AppInstallationViewModel(sourceURL: source, inspect: { try service.inspect(source: source) },
+        // The Claude-side failure that remains when sessions stay open:
+        // evidence that cannot be read, or a launch holding the admission lock.
+        install: { _, _, _ in throw AppInstallationError(.claudeRuntimeBlocked) },
+        openInstalled: { _, _ in Issue.record("A blocked installation must not launch") },
+        safePointWaiter: AppInstallationViewModel.liveSafePointWaiter(requireReady: { _, policy in
+            #expect(policy == .keepSessionsOpen)
+            offeredWhileWaiting = model?.offersConnectionRecovery
+        }),
+        prepareConnectionRecovery: {
+            recoveryCalls += 1
+            return .restartRequired(outstandingUseCount: 13)
+        })
+    model = installer
+    #expect(AppInstallationViewModel.connectionPolicy == .keepSessionsOpen)
+
+    // A replacement is offered; the recovery disclosure is not.
+    await installer.refresh()
+    #expect(installer.phase == .ready && installer.plan?.comparison == .upgrade)
+    #expect(!installer.offersConnectionRecovery)
+
+    await installer.performPrimary()
+    await installer.confirmReplacement()
+    #expect(offeredWhileWaiting == false)
+    // Nor after the failure, whose message must not point at a button that is not there.
+    #expect(installer.phase == .failed && !installer.offersConnectionRecovery)
+    let message = try #require(installer.message)
+    #expect(message == "Claude 연결 기록을 확인하지 못했거나 Claude 연결이 시작되는 중입니다. 잠시 뒤 다시 시도해 주세요. "
+        + "계속되면 Mac을 재시작한 뒤 다시 시도해 주세요.")
+    #expect(!message.contains("연결 복구 준비"))
+    PetL10n.$languageOverride.withValue(.english) {
+        let english = AppInstallationError(.claudeRuntimeBlocked).userMessage
+        #expect(english.contains("restart your Mac") && !english.contains("Prepare Connection Recovery"))
+    }
+    #expect(recoveryCalls == 0 && installer.receipt == nil)
+
+    // What the window does offer is the retry.
+    await installer.refresh()
+    #expect(installer.phase == .ready && installer.canPerformPrimary && !installer.offersConnectionRecovery)
+}
+
 @Test("DMG safe-point retry finishes before the single replacement", .petLanguage(.korean))
 @MainActor
 func appInstallationWaitsForRequestCompletion() async throws {
@@ -451,6 +619,55 @@ func appInstallationWaitsForRequestCompletion() async throws {
     await model.performPrimary()
     await model.confirmReplacement()
     #expect(inspections == 2 && installs.value == 1 && model.phase == .launched)
+}
+
+@Test("The DMG installer shows the blocking reason when its wait times out", .petLanguage(.korean))
+@MainActor
+func appInstallationTimeoutShowsBlockingReason() async throws {
+    let fixture = try InstallationFlowFixture(existingBuild: "18")
+    defer { fixture.remove() }
+    let service = fixture.service, source = fixture.source
+    let installs = InstallationFlowCounter()
+    let timeout = "30초 안에 업데이트 확인을 마치지 못했습니다. 앱은 교체하지 않았습니다. 아래 원인을 확인한 뒤 다시 시도해 주세요."
+    // A pending Codex card first, then a pending approval: the last one is kept.
+    let card = "Blabee에 남은 선택을 처리하거나 건너뛴 뒤 업데이트합니다. 패널을 닫는 것만으로는 처리되지 않습니다."
+    let approval = "대기 중인 승인과 응답 전달이 끝난 뒤 업데이트합니다."
+    var checks = 0
+    var clock: TimeInterval = 0
+    var shownWhileWaiting: [String?] = []
+    var model: AppInstallationViewModel?
+    let installer = AppInstallationViewModel(sourceURL: source, inspect: { try service.inspect(source: source) },
+        install: { _, _, _ in installs.increment(); throw AppInstallationError(.copyFailed) },
+        openInstalled: { _, _ in Issue.record("A wait that timed out must not open an app") },
+        safePointWaiter: .init(requireReady: { _ in
+            checks += 1
+            throw AppUpdateTransitionError.waiting(checks == 1 ? card : approval)
+        }, uptime: { clock }, sleep: { duration in
+            #expect(duration == .milliseconds(500))
+            shownWhileWaiting.append(model?.message)
+            clock += 10
+        }))
+    model = installer
+    await installer.refresh()
+    await installer.performPrimary()
+    await installer.confirmReplacement()
+    #expect(shownWhileWaiting == [card, approval, approval])
+    #expect(installer.phase == .failed && installer.message == timeout + "\n" + approval)
+    // Still the waiter's own 30 seconds: no extra attempt, and nothing was replaced.
+    #expect(checks == 4 && clock == 30)
+    #expect(installs.value == 0 && installer.receipt == nil && installer.plan == nil)
+
+    // A timeout that never reported a reason has only the timeout text.
+    let silent = AppInstallationViewModel(sourceURL: source, inspect: { try service.inspect(source: source) },
+        install: { _, _, _ in installs.increment(); throw AppInstallationError(.copyFailed) },
+        openInstalled: { _, _ in Issue.record("A wait that timed out must not open an app") },
+        safePointWaiter: .init(requireReady: { _ in throw AppUpdateTransactionError.safePointTimedOut },
+            isTransient: { _ in false }, sleep: { _ in Issue.record("A permanent failure must not wait") }))
+    await silent.refresh()
+    await silent.performPrimary()
+    await silent.confirmReplacement()
+    #expect(silent.phase == .failed && silent.message == timeout)
+    #expect(installs.value == 0)
 }
 
 @Test("inspection and cancellation never copy or launch an app", .petLanguage(.korean)) @MainActor
@@ -731,4 +948,51 @@ func appInstallationLegacyRecoveryRechecksComparison(build: String) async throws
     #expect(inspections.value == 2 && !model.showsLegacyQuitConfirmation && !model.canConfirmLegacyQuit)
     await model.confirmLegacyReplacement()
     #expect(installs.value == 1 && model.receipt == nil)
+}
+
+@MainActor
+private func installationFlowWaitUntil(_ condition: @MainActor () -> Bool) async throws {
+    let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+    while !condition(), ContinuousClock.now < deadline { await Task.yield() }
+    #expect(condition())
+}
+
+/// Stands in for the live open-session inspection. It records each candidate
+/// it is asked about and can hold its answer to model a late reply.
+private final class InstallationOpenSessionProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private let result: AppUpdateOpenSessionSummary?
+    private var asked: [URL] = []
+    private var waiter: CheckedContinuation<Void, Never>?
+    private var released: Bool
+
+    init(result: AppUpdateOpenSessionSummary?, released: Bool = false) {
+        self.result = result
+        self.released = released
+    }
+
+    var candidates: [URL] { lock.withLock { asked } }
+    var isWaiting: Bool { lock.withLock { waiter != nil } }
+
+    func inspect(_ candidate: URL) async -> AppUpdateOpenSessionSummary? {
+        await withCheckedContinuation { continuation in
+            let resumeNow = lock.withLock { () -> Bool in
+                asked.append(candidate)
+                if released { return true }
+                waiter = continuation
+                return false
+            }
+            if resumeNow { continuation.resume() }
+        }
+        return result
+    }
+
+    func release() {
+        let pending = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            released = true
+            defer { waiter = nil }
+            return waiter
+        }
+        pending?.resume()
+    }
 }

@@ -20,6 +20,37 @@ See the [README](README.md) for the current download and setup instructions.
 
 ## App updates
 
+### r96 (Unreleased)
+
+#### Changed
+
+- **Update without closing sessions.** Until now an update waited while any Codex or Claude session connected to Blabee was open. Blabee now updates with sessions left open. Open conversations are not closed. An unanswered approval, a selection still being delivered or a remaining card still makes the update wait until it is finished, as before.
+- **Update window.** The button is now "Update" instead of "Sessions Closed — Update". Instead of steps for closing sessions, the window explains what happens to open windows after the update. The DMG installer window shows the same notes when it replaces an installed app.
+- **Up to two previous builds stay compatible.** The new app lists up to two previous builds as compatible. It used to list one. Codex windows opened with a listed build keep their cards after the update.
+- **"Prepare Connection Recovery" removed.** The update window and the DMG installer window no longer show this item. Claude connections no longer block an update, and the item led to an unnecessary instruction to restart the Mac.
+
+#### Fixed
+
+- **Other apps could block an update.** When another app updates itself, a program is upgraded with Homebrew or the Trash is emptied, a process can keep running after its executable file is deleted. If even one such process existed, Blabee refused to replace the app and said it "could not identify some process executables". Blabee now tells this case apart and no longer blocks on it. A process that cannot be identified for any other reason still blocks the replacement.
+- **Leftovers of an earlier update could block the next one.** A half-removed runtime copy of a previous version postponed the next update. It no longer does.
+- **The reason is shown on a timeout.** When the checks before an update did not finish in time, only the timeout text appeared. The DMG installer window and the in-app update now show the last blocking reason below it.
+
+#### Update notes
+
+- **When this takes effect.** The checks of an in-app update run in the version that is installed now; the checks of a DMG install run in the new version. So going from r95 to r96, sessions stay open only when you install from the DMG. The in-app update in r95 still needs sessions closed. In-app updates keep sessions open from r96 on. Quit the Blabee app before installing from the DMG.
+- **Claude windows.** A Claude window opened before the update keeps its conversation. Blabee cards return after you reopen that window. Claude cards on screen and selections not yet delivered at the moment of the update are lost and are not resent. A Claude window opened by r96 or later prints one line in its terminal when an update ends its connection: "Blabee was updated. You can keep using this conversation. Reopen this window to reconnect Blabee." A window opened by r95 or older prints the previous text ("The Blabee connection ended.").
+- **Codex windows.** A Codex window opened with one of the two listed previous builds keeps its cards. A window opened with an older Blabee has to be reopened for cards to appear.
+- **Managed Codex sessions.** Managed Codex sessions opened from the Pet still have to be closed before updating.
+- **Retry.** If a `claude` window is starting or closing, or a Codex Hook is running, at the exact moment of a check, the update can be postponed or stop before the app is replaced. Trying again works.
+- **Disk space.** While any Claude window stays open, runtime copies of previous versions (about 138 MB each) are not removed.
+- r96 does not change `Contracts/v1` or the stored history format. Installation does not reset history.
+- Failed selections are still **not automatically resent**.
+
+#### Validation
+
+- Source tests passed.
+- Building, notarization, installation and an update with real Codex and Claude sessions left open have not been done yet.
+
 ### r95
 
 **Released:** 2026-11-23. **App version:** 0.1.0 (build 95, arm64).
@@ -88,7 +119,7 @@ Every change below is included in r93. The `blabee-v0.1.0+build.92` tag remains 
 #### Changed
 
 - **Automatic update checks.** Blabee now checks for a new release 30 seconds after launch and then every 24 hours, and shows a new version in the panel status line and the menu bar menu. Downloading and installing still wait for you. A release tag that cannot be read is skipped instead of failing the whole check. Because r91 and older only check when you press the button, r93 has to be installed by hand once.
-- **Claude windows stay connected.** Moving to another folder with `cd` no longer ends the connection; the window keeps the folder it was started in. A single failed heartbeat, sleeping for more than an hour, a service restart and an app update no longer end it either: the open window registers again with the same Claude session and the next prompt works. Cards that were open at that moment are withdrawn and are not resent. `/resume` and `/clear` inside a window still need a new `claude`.
+- **Claude windows stay connected.** Moving to another folder with `cd` no longer ends the connection; the window keeps the folder it was started in. A single failed heartbeat, sleeping for more than an hour and a service restart no longer end it either: the open window registers again with the same Claude session and the next prompt works. Cards that were open at that moment are withdrawn and are not resent. `/resume` and `/clear` inside a window still need a new `claude`. (Corrected 2026-11-24: this entry first listed an app update as well, which was wrong. Once the app is replaced by a different build, a Claude window opened before the update does not reconnect to Blabee. The conversation continues, and reopening the window reconnects it.)
 - **Faster with a long history.** Blabee keeps the history it has already verified instead of re-reading and re-checking all of it on every proposal, selection and delivery. With 2,500 recorded events a delivery claim drops from several seconds to a few milliseconds, well inside the Codex Hook time limit. The full history is still verified when the service starts and again every hour. Claude session records are verified once per change instead of four times.
 - **Unsupported Codex versions are turned off clearly.** A session started by an OpenAI-signed Codex that is not on the supported list no longer gets cards that can never be delivered. The session is turned off and the Pet says that this Codex version is not supported yet.
 - **Codex 0.167.0, 0.167.1, 0.167.2, 0.168.0 and 0.169.0 support.** The exact versions join the supported list for the plugin CLI, the managed App Server, workspace routing, and the update lifecycle, with the same package layout as 0.166.0. Only each version's primary `codex` executable is trusted for one-shot Hook approvals. From 0.167.0, commands that an administrator policy marks as requiring a human decision ignore a Hook approval, so for those Codex asks in its own window even after a Pet approval.

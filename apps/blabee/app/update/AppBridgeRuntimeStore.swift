@@ -262,6 +262,62 @@ enum AppBridgeRuntimeStore {
         return active
     }
 
+    /// What `activeRuntimeInventory` could establish. `unverifiedEntryCount`
+    /// counts generations and unpublished stages that failed their own check;
+    /// whether such an entry is still in use is unknown.
+    struct ActiveRuntimeInventory: Equatable, Sendable {
+        let activeIdentities: Set<String>
+        let unverifiedEntryCount: Int
+    }
+
+    /// Display-only variant of `activeRuntimeIdentities` for an update that
+    /// leaves connected sessions open. One generation or unpublished stage
+    /// that fails its own check (for example a copy left half removed by an
+    /// interrupted `collectUnused`) is counted and skipped instead of failing
+    /// the whole listing. Nothing is adopted, repaired or deleted. Whatever
+    /// concerns the store itself still throws: a busy admission or stage, a
+    /// name that is not a generation, and root or lock verification.
+    static func activeRuntimeInventory(
+        storeRootURL: URL = defaultStoreRootURL, validator: (URL) -> String? = signedIdentity
+    ) throws -> ActiveRuntimeInventory {
+        var rootInfo = stat()
+        if lstat(storeRootURL.path, &rootInfo) != 0 {
+            guard errno == ENOENT else { throw unverified() }
+            return .init(activeIdentities: [], unverifiedEntryCount: 0)
+        }
+        let store = try StoreAdmission.acquire(rootURL: storeRootURL, use: .exclusive, create: false, waitForContention: false)
+        var active: Set<String> = []
+        var unverifiedEntries = 0
+        for name in try names(store.root) where name != admissionFileName {
+            if name.hasPrefix(".staging-") {
+                do { try verifyUnpublishedStage(admission: store, name: name) }
+                catch AppRuntimeUseLeaseError.busy { throw CoordinatorError("app_bridge_runtime_store_busy") }
+                catch {
+                    // The entry checks also re-verify the store, so this may be
+                    // the store's failure. Only an entry's own failure is skipped.
+                    try store.verify()
+                    unverifiedEntries += 1
+                }
+                continue
+            }
+            let identity = "sha256:" + name
+            guard OperationalRuntimeIdentity.isValid(identity) else { throw unverified() }
+            do { try verifyGeneration(admission: store, name: name, identity: identity, validator: validator) }
+            catch {
+                try store.verify()
+                unverifiedEntries += 1
+                continue
+            }
+            let executable = appURL(root: storeRootURL, name: name).appendingPathComponent(AppRuntimeUseLease.executablePath)
+            do {
+                let lease = try AppRuntimeUseLease.acquire(executableURL: executable, use: .installation)
+                try lease.verify(at: executable)
+            } catch AppRuntimeUseLeaseError.busy { active.insert(identity) }
+        }
+        try store.verify()
+        return .init(activeIdentities: active, unverifiedEntryCount: unverifiedEntries)
+    }
+
     private static func signedIdentity(_ app: URL) -> String? {
         OperationalRuntimeIdentity.installedIdentity(forExecutable: app.appendingPathComponent(AppRuntimeUseLease.executablePath))
     }

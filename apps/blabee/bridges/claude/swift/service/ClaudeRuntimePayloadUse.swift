@@ -122,10 +122,14 @@ final class ClaudeRuntimePayloadUse: @unchecked Sendable {
         inspectForUpdate(storeRootURL: storeRootURL).status
     }
 
-    /// A valid record still blocks service replacement: current Claude role
-    /// grants bind to one service incarnation and cannot be renewed in-place
-    /// across that boundary. A runtime copy alone must never waive this rule.
-    /// An unavailable result provides no complete count or retention set.
+    /// A valid record means a launcher of this boot may still be serving a
+    /// Claude session. Its role grants bind to one service incarnation of the
+    /// same build and cannot be renewed across an app update, so the two older
+    /// update policies and runtime-copy cleanup treat any record as a blocker.
+    /// Only the keep-sessions-open update policy proceeds with records present:
+    /// those sessions keep running and lose Blabee until they are reopened.
+    /// An unavailable result provides no complete count or retention set and
+    /// blocks every policy.
     static func inspectForUpdate(storeRootURL: URL = ClaudeRuntimePayload.defaultStoreRootURL) -> UpdateInspection {
         do {
             guard let existing = try ClaudePayloadFS.openAbsoluteDirectory(storeRootURL, create: false) else {
@@ -154,13 +158,22 @@ final class ClaudeRuntimePayloadUse: @unchecked Sendable {
     /// Keep this guard alive through publication AND rollback. Runtime users
     /// must hold their existing app executable lease before taking admission;
     /// all admission locks are nonblocking so inverse contention cannot wait.
+    ///
+    /// The default also requires zero use records; runtime-copy cleanup depends
+    /// on that. `allowingOutstandingUses` drops only that requirement, for an
+    /// app update that leaves Claude sessions open: the exclusive admission
+    /// still fences every new launch, prior-boot recovery still runs, and
+    /// evidence that cannot be read still fails. Accepting a record of this
+    /// boot does not release it.
     static func acquireInstallationGuard(storeRootURL: URL = ClaudeRuntimePayload.defaultStoreRootURL,
-                                        bootSessionID: BootSessionIDProvider = systemBootSessionID) throws -> InstallationGuard {
+                                        bootSessionID: BootSessionIDProvider = systemBootSessionID,
+                                        allowingOutstandingUses: Bool = false) throws -> InstallationGuard {
         let boot = try validatedBootSessionID(bootSessionID)
         let admission = try ClaudePayloadAdmission.acquire(rootURL: storeRootURL, create: true)
         do {
             _ = try recoverLocked(admission, boot: boot)
-            guard try readRecords(root: admission.root).isEmpty else { throw CoordinatorError("claude_runtime_in_use") }
+            let records = try readRecords(root: admission.root)
+            guard allowingOutstandingUses || records.isEmpty else { throw CoordinatorError("claude_runtime_in_use") }
             try admission.verify()
             return InstallationGuard(admission)
         } catch { admission.release(); throw error }

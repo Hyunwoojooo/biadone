@@ -3,7 +3,8 @@ import Combine
 import SwiftUI
 
 /// An application-owned window survives the floating panel disappearing while
-/// the user saves work or closes sessions in another application.
+/// the user works in another application, for example to finish a pending
+/// approval or card before the update continues.
 @MainActor
 final class PetAppUpdateWindowController: NSWindowController, NSWindowDelegate {
     let controller: AppUpdateTransactionController
@@ -126,9 +127,34 @@ struct PetAppUpdateWindowView: View {
     @ObservedObject var controller: AppUpdateTransactionController
     let onClose: () -> Void
 
+    static let startUpdateIdentifier = "start-update-keeping-sessions-open"
+
+    /// The policy of this window's only action, `startUpdate`.
+    static let connectionPolicy: AppUpdateConnectionPolicy = .keepSessionsOpen
+
     private var showsSessionInstructions: Bool {
         controller.preparedReview != nil
             && [.review, .deferred, .waitingForSessionExit, .waitingForSafePoint].contains(controller.phase)
+    }
+
+    /// Whether the body shows the connection recovery disclosure and button.
+    /// Never while this window keeps sessions open; the controller's recovery
+    /// methods and phases stay for a policy that waits on Claude records.
+    var offersConnectionRecovery: Bool {
+        PetAppUpdatePresentation.offersConnectionRecovery(policy: Self.connectionPolicy)
+            && (showsSessionInstructions || controller.phase == .preparingConnectionRecovery)
+    }
+
+    /// The open-session inspection is advisory and may answer late or not at
+    /// all. Until then the notes are the one line that needs no evidence.
+    var openSessionNotes: [String] {
+        PetAppUpdatePresentation.openSessionNotes(controller.openSessionSummary)
+    }
+
+    /// The only action of the confirmation button. Connected Codex and Claude
+    /// sessions stay open; the controller still waits on unfinished requests.
+    func startUpdate() {
+        controller.installKeepingSessionsOpen()
     }
 
     var body: some View {
@@ -161,7 +187,7 @@ struct PetAppUpdateWindowView: View {
                     .accessibilityIdentifier("app-update-window-status")
 
                     if showsSessionInstructions {
-                        PetAppUpdateSessionInstructionsView()
+                        PetAppUpdateSessionInstructionsView(notes: openSessionNotes)
                         ForEach(controller.preparedReview?.blockers ?? [], id: \.self) { blocker in
                             Label(blocker, systemImage: "exclamationmark.triangle")
                                 .foregroundStyle(.orange)
@@ -171,7 +197,7 @@ struct PetAppUpdateWindowView: View {
                             .font(.blabee(.caption)).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    if showsSessionInstructions || controller.phase == .preparingConnectionRecovery {
+                    if offersConnectionRecovery {
                         DisclosureGroup(PetAppUpdatePresentation.connectionRecoveryTitle) {
                             PetAppUpdateConnectionRecoveryInstructionsView(
                                 canPrepare: controller.canPrepareConnectionRecovery,
@@ -232,12 +258,10 @@ struct PetAppUpdateWindowView: View {
     @ViewBuilder
     private var confirmationButton: some View {
         if [.review, .deferred].contains(controller.phase) {
-            Button(PetAppUpdatePresentation.confirmationTitle) {
-                controller.confirmClosedSessionsAndInstall()
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(!controller.canBeginInstallation)
-            .accessibilityIdentifier("confirm-closed-sessions-update")
+            Button(PetAppUpdatePresentation.confirmationTitle, action: startUpdate)
+                .buttonStyle(.borderedProminent)
+                .disabled(!controller.canBeginInstallation)
+                .accessibilityIdentifier(Self.startUpdateIdentifier)
         }
     }
 }

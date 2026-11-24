@@ -297,18 +297,23 @@ struct PetAppUpdateWindowTests {
 
     @Test("session instructions wrap in both languages without claiming sessions were detected")
     func instructionsRenderAndWrap() throws {
+        let full = AppUpdateOpenSessionSummary(claudeConnectionCount: 13, mayNeedReopenForCodex: true)
         for language in PetUILanguage.allCases {
             try PetL10n.$languageOverride.withValue(language) {
-                let wide = NSHostingView(rootView: PetAppUpdateSessionInstructionsView().frame(width: 480))
-                let narrow = NSHostingView(rootView: PetAppUpdateSessionInstructionsView().frame(width: 280))
+                let notes = PetAppUpdatePresentation.openSessionNotes(full)
+                let wide = NSHostingView(rootView: PetAppUpdateSessionInstructionsView(notes: notes).frame(width: 480))
+                let narrow = NSHostingView(rootView: PetAppUpdateSessionInstructionsView(notes: notes).frame(width: 280))
                 #expect(abs(narrow.fittingSize.width - 280) < 0.01)
                 #expect(narrow.fittingSize.height > wide.fittingSize.height + 20)
-                #expect(PetAppUpdatePresentation.sessionClosureSteps.count == 3)
-                #expect(PetAppUpdatePresentation.confirmationTitle == (language == .english
-                    ? "Sessions Closed — Update" : "세션 종료 완료 · 업데이트"))
-                let wording = PetAppUpdatePresentation.sessionClosureSteps.joined(separator: " ")
+                #expect(notes.count == 3)
+                #expect(PetAppUpdatePresentation.confirmationTitle == (language == .english ? "Update" : "업데이트"))
+                // Nothing is counted until the inspection answers, and a zero
+                // count is never shown as a detected number of sessions.
+                let empty = AppUpdateOpenSessionSummary(claudeConnectionCount: 0, mayNeedReopenForCodex: false)
+                let wording = (PetAppUpdatePresentation.openSessionNotes(nil)
+                    + PetAppUpdatePresentation.openSessionNotes(empty)).joined(separator: " ")
                     + PetAppUpdatePresentation.restartExplanation
-                #expect(!wording.contains("0 sessions") && !wording.contains("0개"))
+                #expect(!wording.contains("0 sessions") && !wording.contains("0개") && !wording.contains("0 Claude"))
 
                 narrow.frame = NSRect(origin: .zero, size: narrow.fittingSize)
                 narrow.layoutSubtreeIfNeeded()
@@ -385,6 +390,209 @@ struct PetAppUpdateWindowTests {
         }
     }
 
+    @Test("The update button starts an installation that keeps sessions open")
+    func updateButtonKeepsSessionsOpen() async throws {
+        var response: CheckedContinuation<Void, Never>?
+        var closureChecks = 0
+        let f = try UpdateWindowFixture(
+            waiter: .init(requireReady: { _ in closureChecks += 1 }),
+            openWaiter: .init(requireReady: { _ in await withCheckedContinuation { response = $0 } }),
+            helperPolicy: .keepSessionsOpen)
+        let view = PetAppUpdateWindowView(controller: f.controller, onClose: {})
+        #expect(PetAppUpdateWindowView.startUpdateIdentifier == "start-update-keeping-sessions-open")
+        // Nothing has been downloaded or reviewed yet, so the button cannot start anything.
+        view.startUpdate()
+        await f.controller.prepare(f.release)
+        #expect(f.controller.phase == .review && f.helperCalls == 0)
+
+        view.startUpdate()
+        try await waitUntil { response != nil }
+        #expect(f.controller.phase == .waitingForSafePoint)
+        #expect(PetAppUpdatePresentation.title(for: f.controller.phase) == "Blabee 재시작 전 확인 중")
+        #expect(f.helperCalls == 0 && f.terminationCalls == 0)
+        response?.resume()
+        try await waitUntil { f.terminationCalls == 1 }
+        #expect(f.helperPolicies == [.keepSessionsOpen])
+        #expect(closureChecks == 0)
+        #expect(f.controller.phase == .updating)
+    }
+
+    @Test("closing while the update waits with sessions open ignores a late successful response")
+    func closeDuringOpenSessionWait() async throws {
+        var response: CheckedContinuation<Void, Never>?
+        let f = try UpdateWindowFixture(openWaiter: .init(requireReady: { _ in
+            await withCheckedContinuation { response = $0 }
+        }), helperPolicy: .keepSessionsOpen)
+        await f.controller.prepare(f.release)
+        PetAppUpdateWindowView(controller: f.controller, onClose: {}).startUpdate()
+        try await waitUntil { response != nil }
+        #expect(f.controller.phase == .waitingForSafePoint)
+        f.window.close()
+        #expect(f.controller.phase == .idle && f.controller.preparedReview == nil)
+        response?.resume()
+        for _ in 0..<5 { await Task.yield() }
+        #expect(f.helperCalls == 0 && f.terminationCalls == 0)
+        #expect(f.controller.phase == .idle)
+    }
+
+    @Test("The update window does not offer connection recovery while sessions stay open")
+    func windowDoesNotOfferConnectionRecovery() async throws {
+        var response: CheckedContinuation<Void, any Error>?
+        let f = try UpdateWindowFixture(
+            openWaiter: .init(requireReady: { _ in
+                try await withCheckedThrowingContinuation { response = $0 }
+            }),
+            helperPolicy: .keepSessionsOpen,
+            // What the recovery would answer with Claude windows open: the
+            // restart advice that is false for an update keeping them open.
+            prepareRecovery: { .restartRequired(outstandingUseCount: 13) })
+        defer { f.window.close() }
+        let view = PetAppUpdateWindowView(controller: f.controller, onClose: {})
+        #expect(PetAppUpdateWindowView.connectionPolicy == .keepSessionsOpen)
+        #expect(!PetAppUpdatePresentation.offersConnectionRecovery(policy: .keepSessionsOpen))
+        // The retained flow keeps its condition for the policies that wait on Claude records.
+        #expect(PetAppUpdatePresentation.offersConnectionRecovery(policy: .userConfirmedSessionClosure))
+        #expect(PetAppUpdatePresentation.offersConnectionRecovery(policy: .preserve))
+
+        // Review: the Update button is live and the disclosure is absent.
+        await f.controller.prepare(f.release)
+        #expect(f.controller.phase == .review && f.controller.canBeginInstallation)
+        #expect(!view.offersConnectionRecovery)
+
+        // While the update waits on an unfinished request.
+        view.startUpdate()
+        try await waitUntil { response != nil }
+        #expect(f.controller.phase == .waitingForSafePoint)
+        #expect(!view.offersConnectionRecovery)
+
+        // The wait ended without a helper: Update is offered again, recovery still is not.
+        response?.resume(throwing: AppUpdateTransitionError.unverified)
+        try await waitUntil { f.controller.phase == .deferred }
+        #expect(f.controller.canBeginInstallation && !view.offersConnectionRecovery)
+
+        // Nothing here started the recovery, and the verified download is intact.
+        #expect(f.recoveryCalls == 0 && f.helperCalls == 0 && f.terminationCalls == 0)
+        #expect(f.controller.preparedReview != nil)
+        #expect(await f.download.cleanups == 0)
+    }
+
+    @Test("Open-session notes list Claude windows and the Codex caveat only when present")
+    func openSessionNotesFollowTheSummary() {
+        func notes(_ claude: Int, _ codex: Bool) -> [String] {
+            PetAppUpdatePresentation.openSessionNotes(
+                .init(claudeConnectionCount: claude, mayNeedReopenForCodex: codex))
+        }
+        let base = "열려 있는 세션은 닫지 않아도 됩니다."
+        let claude = "Claude 창 13개: 대화는 그대로 이어집니다. Blabee 카드는 그 창을 다시 열면 돌아옵니다. "
+            + "지금 떠 있는 Claude 카드와 아직 전달되지 않은 선택은 사라집니다."
+        let codex = "두 버전보다 오래된 Blabee로 연 Codex 창이 있다면 그 창도 다시 열어야 카드가 뜹니다."
+        // Before the inspection answers, and when it fails, only the base line.
+        #expect(PetAppUpdatePresentation.openSessionNotes(nil) == [base])
+        #expect(notes(0, false) == [base])
+        #expect(notes(13, false) == [base, claude])
+        #expect(notes(0, true) == [base, codex])
+        #expect(notes(13, true) == [base, claude, codex])
+        #expect(notes(1, false).last?.hasPrefix("Claude 창 1개: ") == true)
+        // The runtime inventory cannot count Codex windows, so that line never has a number.
+        let codexLineHasNumber = codex.contains { $0.isNumber }
+        #expect(!codexLineHasNumber)
+
+        PetL10n.$languageOverride.withValue(.english) {
+            let english = notes(13, true)
+            #expect(english.count == 3)
+            #expect(english[0] == "You do not need to close open sessions.")
+            #expect(english[1].hasPrefix("13 Claude window(s): "))
+            let englishCodexLineHasNumber = english[2].contains { $0.isNumber }
+            #expect(english[2].contains("Codex") && !englishCodexLineHasNumber)
+            #expect(PetAppUpdatePresentation.openSessionNotes(nil) == [english[0]])
+        }
+    }
+
+    @Test("The review step no longer lists session-closure steps")
+    func reviewShowsOpenSessionNotesInsteadOfClosureSteps() async throws {
+        let summary = AppUpdateOpenSessionSummary(claudeConnectionCount: 13, mayNeedReopenForCodex: true)
+        let inspection = UpdateWindowInspectionProbe(result: summary)
+        let f = try UpdateWindowFixture(inspectOpenSessions: { await inspection.inspect($0) })
+        defer { f.window.close() }
+        let view = PetAppUpdateWindowView(controller: f.controller, onClose: {})
+        await f.controller.prepare(f.release)
+        try await waitUntil { inspection.isWaiting }
+
+        // The review is complete and usable while the summary is still unknown.
+        #expect(f.controller.phase == .review && f.controller.canBeginInstallation)
+        #expect(f.controller.openSessionSummary == nil)
+        #expect(view.openSessionNotes == ["열려 있는 세션은 닫지 않아도 됩니다."])
+        #expect(PetAppUpdatePresentation.title(for: .review) == "업데이트할 준비가 됐습니다")
+        #expect(PetAppUpdatePresentation.confirmationTitle == "업데이트")
+
+        // A late answer adds its lines without changing the step.
+        inspection.release()
+        try await waitUntil { f.controller.openSessionSummary == summary }
+        #expect(view.openSessionNotes == PetAppUpdatePresentation.openSessionNotes(summary))
+        #expect(view.openSessionNotes.count == 3)
+        #expect(f.controller.phase == .review && f.controller.canBeginInstallation)
+        #expect(inspection.candidates == [f.prepared.applicationURL])
+
+        // Everything the review step shows, in both languages: no instruction
+        // to close Codex or Claude sessions, and no confirmation of closure.
+        let asked = ["종료해 주세요", "종료하세요", "종료한 뒤", "종료해도", "세션 종료 완료", "Sessions Closed",
+                     "Close those sessions", "close connected", "Close connected", "closing connected",
+                     "Claude is closed"]
+        for language in PetUILanguage.allCases {
+            PetL10n.$languageOverride.withValue(language) {
+                let wording = ([PetAppUpdatePresentation.title(for: .review),
+                                PetAppUpdatePresentation.confirmationTitle,
+                                PetAppUpdatePresentation.restartExplanation,
+                                PetAppUpdatePresentation.returnExplanation,
+                                PetAppUpdatePresentation.connectionRecoveryTitle,
+                                PetAppUpdatePresentation.connectionRecoveryExplanation,
+                                PetAppUpdatePresentation.connectionRecoveryClear]
+                    + PetAppUpdatePresentation.openSessionNotes(nil)
+                    + PetAppUpdatePresentation.openSessionNotes(summary)).joined(separator: "\n")
+                for phrase in asked { #expect(!wording.contains(phrase), "\(language): \(phrase)") }
+                #expect(PetAppUpdatePresentation.title(for: .review)
+                    == (language == .english ? "Ready to update" : "업데이트할 준비가 됐습니다"))
+            }
+        }
+        #expect(!f.controller.detail.contains("종료"))
+
+        // The notes are what the step renders: more notes take more room.
+        let short = NSHostingView(rootView: PetAppUpdateSessionInstructionsView(
+            notes: PetAppUpdatePresentation.openSessionNotes(nil)).frame(width: 420))
+        let long = NSHostingView(rootView: PetAppUpdateSessionInstructionsView(
+            notes: view.openSessionNotes).frame(width: 420))
+        #expect(long.fittingSize.height > short.fittingSize.height + 20)
+        #expect(f.helperCalls == 0 && f.terminationCalls == 0)
+    }
+
+    @Test("The pending-request note says the update waits and need not be cancelled")
+    func pendingRequestNoteDoesNotAskToCancel() {
+        // Shown under the session notes in review, while waiting and when deferred.
+        #expect(PetAppUpdatePresentation.returnExplanation
+            == "Blabee에 선택이나 승인 요청이 남아 있으면 업데이트가 기다립니다. "
+            + "요청을 처리하거나 선택 카드에서 ‘선택 건너뛰기’를 누르면 이어집니다. "
+            + "업데이트를 취소할 필요는 없습니다. 창에 ‘업데이트’ 버튼이 다시 보이면 한 번 더 눌러 주세요.")
+        PetL10n.$languageOverride.withValue(.english) {
+            let english = PetAppUpdatePresentation.returnExplanation
+            #expect(english.contains("the update waits") && english.contains("do not need to cancel the update"))
+            #expect(english.contains("Skip Choices") && english.contains("press it once more"))
+            // The old instruction: cancelling discards the verified download.
+            #expect(!english.contains("cancel the update,") && !english.contains("Then retry"))
+        }
+    }
+
+    @Test("The available-update description no longer announces closing sessions")
+    func availableDescriptionKeepsSessionsOpen() throws {
+        let f = try UpdateWindowFixture()
+        #expect(PetAppUpdateState.available(f.release).detail
+            == "업데이트를 누르면 설치 파일을 다운로드하고 검증합니다. 별도 창에서 확인한 뒤 Blabee를 재시작합니다. "
+            + "열려 있는 Codex·Claude 세션은 닫지 않아도 됩니다.")
+        PetL10n.$languageOverride.withValue(.english) {
+            let english = PetAppUpdateState.available(f.release).detail
+            #expect(english.contains("do not need to close") && !english.contains("close connected"))
+        }
+    }
+
     private func waitUntil(_ condition: @MainActor () -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         while !condition(), ContinuousClock.now < deadline { await Task.yield() }
@@ -412,11 +620,17 @@ private final class UpdateWindowFixture {
     lazy var window = PetAppUpdateWindowController(controller: controller)
     private let counts: UpdateWindowCounts
     var helperCalls: Int { counts.helperCalls }
+    var helperPolicies: [AppUpdateConnectionPolicy] { counts.helperPolicies }
     var terminationCalls: Int { counts.terminationCalls }
     var recoveryCalls: Int { counts.recoveryCalls }
 
+    /// Every dependency is inert here. In particular the open-session waiter
+    /// and inspection never fall back to the live preflight or the live stores.
     init(installedIdentity: String = "sha256:" + String(repeating: "a", count: 64),
          waiter: AppUpdateSafePointWaiter = .init(requireReady: { _ in }),
+         openWaiter: AppUpdateSafePointWaiter = .init(requireReady: { _ in }),
+         inspectOpenSessions: @escaping @Sendable (URL) async -> AppUpdateOpenSessionSummary? = { _ in nil },
+         helperPolicy: AppUpdateConnectionPolicy = .userConfirmedSessionClosure,
          prepareRecovery: (@MainActor () async throws -> ClaudeRuntimePayloadUse.RecoveryPreparation)? = nil,
          holdHelper: (@MainActor () async -> Void)? = nil) throws {
         let version = try #require(PetAppUpdateVersion(version: "0.1.0", build: "84"))
@@ -441,6 +655,8 @@ private final class UpdateWindowFixture {
         self.counts = counts
         controller = AppUpdateTransactionController(store: store,
             closedSessionsWaiter: waiter,
+            openSessionsWaiter: openWaiter,
+            inspectOpenSessions: inspectOpenSessions,
             prepareDownload: { _ in await download.prepare() },
             cleanupDownload: { _ in await download.cleanup() },
             installedVersion: { (version: current, identity: installedIdentity) },
@@ -449,7 +665,8 @@ private final class UpdateWindowFixture {
                 return try await prepareRecovery?() ?? .clear
             },
             prepareHelper: { _, policy in
-                #expect(policy == .userConfirmedSessionClosure)
+                #expect(policy == helperPolicy)
+                counts.helperPolicies.append(policy)
                 counts.helperCalls += 1
                 if let holdHelper { await holdHelper() }
             }, terminateApplication: { counts.terminationCalls += 1 })
@@ -459,6 +676,44 @@ private final class UpdateWindowFixture {
 @MainActor
 private final class UpdateWindowCounts {
     var helperCalls = 0
+    var helperPolicies: [AppUpdateConnectionPolicy] = []
     var terminationCalls = 0
     var recoveryCalls = 0
+}
+
+/// Holds the single open-session inspection until the test releases it, so a
+/// late answer can be observed. It never reads a real store.
+private final class UpdateWindowInspectionProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private let result: AppUpdateOpenSessionSummary?
+    private var asked: [URL] = []
+    private var waiter: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    init(result: AppUpdateOpenSessionSummary?) { self.result = result }
+
+    var candidates: [URL] { lock.withLock { asked } }
+    var isWaiting: Bool { lock.withLock { waiter != nil } }
+
+    func inspect(_ candidate: URL) async -> AppUpdateOpenSessionSummary? {
+        await withCheckedContinuation { continuation in
+            let resumeNow = lock.withLock { () -> Bool in
+                asked.append(candidate)
+                if released { return true }
+                waiter = continuation
+                return false
+            }
+            if resumeNow { continuation.resume() }
+        }
+        return result
+    }
+
+    func release() {
+        let pending = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            released = true
+            defer { waiter = nil }
+            return waiter
+        }
+        pending?.resume()
+    }
 }

@@ -5,9 +5,21 @@ import Foundation
 
 /// Explicit normal-shutdown consent is different from proving that an agent's
 /// task completed. The disconnected path never completes or replays that task.
+/// `keepSessionsOpen` replaces the app while connected sessions stay open. It
+/// closes, restores and replays nothing either, and unfinished Codex-side
+/// requests still make it wait.
 enum AppUpdateConnectionPolicy: Equatable, Sendable {
     case preserve
     case userConfirmedSessionClosure
+    case keepSessionsOpen
+}
+
+/// Display-only facts for an update that keeps sessions open; neither value is
+/// a gate. The runtime inventory is a set of identities that Claude launchers
+/// and Codex MCP processes can share, so there is no Codex count.
+struct AppUpdateOpenSessionSummary: Equatable, Sendable {
+    let claudeConnectionCount: Int
+    let mayNeedReopenForCodex: Bool
 }
 
 enum AppUpdateTransitionError: Error, Equatable, LocalizedError {
@@ -82,11 +94,12 @@ struct AppUpdateServiceReadiness: Decodable, Equatable, Sendable {
                     korean: "Blabee에 남은 선택을 처리하거나 건너뛴 뒤 업데이트합니다. 패널을 닫는 것만으로는 처리되지 않습니다."))
             }
             // UserPromptSubmit/Stop bookkeeping is volatile and does not prove
-            // that a native Codex host is still alive. Only the separate,
-            // explicitly confirmed normal-shutdown flow may leave it behind.
-            // The caller also requires clear bridge/Claude/legacy use; the
+            // that a native Codex host is still alive. Only two flows may leave
+            // it behind: explicitly confirmed normal shutdown, whose caller also
+            // requires clear bridge/Claude/legacy use, and keeping sessions
+            // open, where the turn keeps running and only its card is lost. The
             // helper repeats this under exclusive admission before shutdown.
-            guard policy == .userConfirmedSessionClosure else {
+            guard policy != .preserve else {
                 throw AppUpdateTransitionError.unverified
             }
             return
@@ -133,31 +146,106 @@ enum AppUpdateTransitionPreflight {
         candidate: OperationalRuntimeIdentitySnapshot, activeIdentities: Set<String>,
         policy: AppUpdateConnectionPolicy
     ) throws {
-        if policy == .userConfirmedSessionClosure {
+        switch policy {
+        case .userConfirmedSessionClosure:
             guard activeIdentities.isEmpty else {
                 throw AppUpdateTransitionError.waiting(PetL10n.text(
                     "A Blabee connection is still open. Save your work and close the connected Codex and Claude sessions normally. This window will check again automatically.",
                     korean: "Blabee 연결이 아직 열려 있습니다. 작업을 저장하고 연결된 Codex·Claude 세션을 정상 종료해 주세요. 이 창에서 자동으로 다시 확인합니다."))
             }
-        } else {
+        case .preserve:
             try requireCompatibleRuntimes(candidate: candidate, activeIdentities: activeIdentities)
+        case .keepSessionsOpen:
+            // Open connections stay open, compatible or not. Whether a window
+            // has to be reopened is reported by openSessionSummary, not enforced.
+            return
         }
+    }
+
+    // Long-lived MCP uses only these four contracts. Approval is always
+    // handled by fresh installed Hook clients, never by an allowlisted old client.
+    private static let longLivedRequestTypes: Set<String> = ["emit_decision", "session_start", "stop", "user_prompt_submit"]
+
+    private static func servesLongLivedRequests(
+        _ candidate: OperationalRuntimeIdentitySnapshot, from identity: String
+    ) -> Bool {
+        if identity == candidate.runtimeIdentity { return true }
+        guard let allowed = candidate.allowedRequestTypes(forCompatibleIdentity: identity) else { return false }
+        return longLivedRequestTypes.isSubset(of: allowed)
     }
 
     static func requireCompatibleRuntimes(
         candidate: OperationalRuntimeIdentitySnapshot, activeIdentities: Set<String>
     ) throws {
-        // Long-lived MCP uses only these four contracts. Approval is always
-        // handled by fresh installed Hook clients, never by an allowlisted old client.
-        let required: Set<String> = ["emit_decision", "session_start", "stop", "user_prompt_submit"]
-        for identity in activeIdentities where identity != candidate.runtimeIdentity {
-            guard let allowed = candidate.allowedRequestTypes(forCompatibleIdentity: identity),
-                  required.isSubset(of: allowed) else {
-                throw AppUpdateTransitionError.reconnect(PetL10n.text(
-                    "An older Blabee connection is not compatible with this update. Reconnect that Codex connection, then retry. Conversations will not be closed automatically.",
-                    korean: "이 업데이트와 호환되지 않는 이전 Blabee 연결이 있습니다. 해당 Codex 연결을 다시 연결한 뒤 재시도해 주세요. 대화를 자동 종료하지 않습니다."))
-            }
+        for identity in activeIdentities where !servesLongLivedRequests(candidate, from: identity) {
+            throw AppUpdateTransitionError.reconnect(PetL10n.text(
+                "An older Blabee connection is not compatible with this update. Reconnect that Codex connection, then retry. Conversations will not be closed automatically.",
+                korean: "이 업데이트와 호환되지 않는 이전 Blabee 연결이 있습니다. 해당 Codex 연결을 다시 연결한 뒤 재시도해 주세요. 대화를 자동 종료하지 않습니다."))
         }
+    }
+
+    /// Advisory, for the review step only. A runtime that could not be verified
+    /// is reported like an incompatible one because its compatibility is unknown.
+    static func openSessionSummary(
+        candidate: OperationalRuntimeIdentitySnapshot,
+        claude: ClaudeRuntimePayloadUse.UpdateInspection,
+        inventory: AppBridgeRuntimeStore.ActiveRuntimeInventory
+    ) -> AppUpdateOpenSessionSummary {
+        .init(claudeConnectionCount: claude.outstandingUseCount ?? 0,
+              mayNeedReopenForCodex: inventory.unverifiedEntryCount > 0
+                || inventory.activeIdentities.contains { !servesLongLivedRequests(candidate, from: $0) })
+    }
+
+    /// Live and synchronous; call it off the main thread. It reads the same
+    /// evidence as the keep-sessions-open preflight, including prior-boot
+    /// recovery so that the count excludes records a restart already ended. A
+    /// failure means "no summary" to the caller and never blocks an update.
+    static func openSessionSummary(candidateApplicationURL: URL) throws -> AppUpdateOpenSessionSummary {
+        let candidateExecutable = candidateApplicationURL.appendingPathComponent(AppRuntimeUseLease.executablePath)
+        guard let candidate = OperationalRuntimeIdentity.installedSnapshot(forExecutable: candidateExecutable) else {
+            throw AppUpdateTransitionError.unverified
+        }
+        let claude = try recoverAndRequireClaudeReadable()
+        let inventory = try AppBridgeRuntimeStore.activeRuntimeInventory()
+        return openSessionSummary(candidate: candidate, claude: claude, inventory: inventory)
+    }
+
+    /// Runtime-store step of the preflight. The store reads are parameters so
+    /// that isolated fixtures can exercise the policy mapping.
+    static func requireRuntimeStoreReady(
+        candidate: OperationalRuntimeIdentitySnapshot, policy: AppUpdateConnectionPolicy,
+        activeIdentities: () throws -> Set<String> = { try AppBridgeRuntimeStore.activeRuntimeIdentities() },
+        inventory: () throws -> AppBridgeRuntimeStore.ActiveRuntimeInventory = { try AppBridgeRuntimeStore.activeRuntimeInventory() }
+    ) throws {
+        if policy == .keepSessionsOpen {
+            // Open runtimes do not block this policy, so nothing the inventory
+            // returns is a gate. It is still read: a connection that is just
+            // starting must finish, and a store that cannot be verified defers.
+            do { _ = try inventory() }
+            catch let error as CoordinatorError where error.code == "app_bridge_runtime_store_busy" {
+                throw runtimeStoreStartingError()
+            }
+            catch { throw AppUpdateTransitionError.unverified }
+            return
+        }
+        do {
+            try requireRuntimeConnections(candidate: candidate, activeIdentities: activeIdentities(), policy: policy)
+        } catch let error as AppUpdateTransitionError { throw error }
+        catch let error as CoordinatorError where error.code == "app_bridge_runtime_store_busy" {
+            throw runtimeStoreStartingError()
+        }
+        catch let error as CoordinatorError where error.code == "app_bridge_runtime_staging_unverified" {
+            throw AppUpdateTransitionError.reconnect(PetL10n.text(
+                "An unfinished connection runtime needs inspection. The files are preserved; contact support if retrying does not resolve this.",
+                korean: "완료되지 않은 연결 실행 사본의 확인이 필요합니다. 파일은 보존했습니다. 재시도 후에도 계속되면 지원팀에 문의해 주세요."))
+        }
+        catch { throw AppUpdateTransitionError.unverified }
+    }
+
+    private static func runtimeStoreStartingError() -> AppUpdateTransitionError {
+        .waiting(PetL10n.text(
+            "Waiting for a Blabee connection to finish starting.",
+            korean: "Blabee 연결 시작이 끝나기를 기다립니다."))
     }
 
     static func requireClaudeReady(_ inspection: ClaudeRuntimePayloadUse.UpdateInspection) throws {
@@ -185,43 +273,58 @@ enum AppUpdateTransitionPreflight {
         try requireClaudeReady(inspect())
     }
 
+    /// Keeping sessions open accepts outstanding use records and hands the
+    /// inspection back for display. Recovery of prior-boot evidence still runs
+    /// first, and evidence that cannot be read, or an inspection whose status
+    /// and count contradict each other, still postpones the update.
+    static func recoverAndRequireClaudeReadable(
+        recover: () throws -> Int = { try ClaudeRuntimePayloadUse.recoverAfterRestart() },
+        inspect: () -> ClaudeRuntimePayloadUse.UpdateInspection = { ClaudeRuntimePayloadUse.inspectForUpdate() }
+    ) throws -> ClaudeRuntimePayloadUse.UpdateInspection {
+        do { _ = try recover() }
+        catch { throw AppUpdateTransitionError.unverified }
+        let inspection = inspect()
+        switch inspection.status {
+        case .clear:
+            guard inspection.outstandingUseCount == 0 else { throw AppUpdateTransitionError.unverified }
+        case .inUse:
+            guard let count = inspection.outstandingUseCount, count > 0 else { throw AppUpdateTransitionError.unverified }
+        case .unavailable: throw AppUpdateTransitionError.unverified
+        }
+        return inspection
+    }
+
+    /// What a live managed Codex host means for each policy. It keeps running
+    /// the installed executable, so keeping sessions open waits for it as well.
+    static func liveManagedCodexSessionError(policy: AppUpdateConnectionPolicy) -> AppUpdateTransitionError {
+        if policy == .preserve {
+            return .reconnect(PetL10n.text(
+                "A legacy managed Codex connection requires a normal disconnect before this update. Save it and close that connection, then retry.",
+                korean: "이전 자동 복원 방식의 Codex 연결은 이번 업데이트 전에 정상 종료가 필요합니다. 작업을 저장하고 해당 연결을 종료한 뒤 재시도해 주세요."))
+        }
+        return .waiting(PetL10n.text(
+            "A managed Codex session is still open. Save your work and close it normally. The update will continue after its connection closes.",
+            korean: "Codex 관리 세션이 아직 열려 있습니다. 작업을 저장하고 정상 종료해 주세요. 연결이 닫히면 업데이트가 이어집니다."))
+    }
+
     static func requireReadySynchronously(candidateApplicationURL: URL,
                                          policy: AppUpdateConnectionPolicy = .preserve) throws {
         let candidateExecutable = candidateApplicationURL.appendingPathComponent(AppRuntimeUseLease.executablePath)
         guard let candidate = OperationalRuntimeIdentity.installedSnapshot(forExecutable: candidateExecutable) else {
             throw AppUpdateTransitionError.unverified
         }
-        try recoverAndRequireClaudeReady()
-        do {
-            try requireRuntimeConnections(candidate: candidate,
-                activeIdentities: AppBridgeRuntimeStore.activeRuntimeIdentities(), policy: policy)
-        } catch let error as AppUpdateTransitionError { throw error }
-        catch let error as CoordinatorError where error.code == "app_bridge_runtime_store_busy" {
-            throw AppUpdateTransitionError.waiting(PetL10n.text(
-                "Waiting for a Blabee connection to finish starting.",
-                korean: "Blabee 연결 시작이 끝나기를 기다립니다."))
-        }
-        catch let error as CoordinatorError where error.code == "app_bridge_runtime_staging_unverified" {
-            throw AppUpdateTransitionError.reconnect(PetL10n.text(
-                "An unfinished connection runtime needs inspection. The files are preserved; contact support if retrying does not resolve this.",
-                korean: "완료되지 않은 연결 실행 사본의 확인이 필요합니다. 파일은 보존했습니다. 재시도 후에도 계속되면 지원팀에 문의해 주세요."))
-        }
-        catch { throw AppUpdateTransitionError.unverified }
-        // Legacy managed supervisors also run copied apps, but their approval
-        // protocol is not in the old-MCP allowlist. Keeping them open must not
-        // silently turn into broken approvals or an automatic stop/resume.
+        if policy == .keepSessionsOpen { _ = try recoverAndRequireClaudeReadable() }
+        else { try recoverAndRequireClaudeReady() }
+        try requireRuntimeStoreReady(candidate: candidate, policy: policy)
+        // Pet-opened managed Codex supervisors keep running the installed
+        // executable, and their approval protocol is not in the old-MCP
+        // allowlist. Every policy stops here while one is alive; none turns it
+        // into broken approvals or an automatic stop/resume.
         let registry = UpdateManagedCodexRegistry()
         if FileManager.default.fileExists(atPath: registry.directoryURL.path) {
             for record in try registry.records() {
                 if try UpdateManagedCodexProcessIdentity.isAlive(pid: record.hostPID, startTime: record.hostStartTime) {
-                    if policy == .userConfirmedSessionClosure {
-                        throw AppUpdateTransitionError.waiting(PetL10n.text(
-                            "A managed Codex session is still open. Save your work and close it normally. The update will continue after its connection closes.",
-                            korean: "Codex 관리 세션이 아직 열려 있습니다. 작업을 저장하고 정상 종료해 주세요. 연결이 닫히면 업데이트가 이어집니다."))
-                    }
-                    throw AppUpdateTransitionError.reconnect(PetL10n.text(
-                        "A legacy managed Codex connection requires a normal disconnect before this update. Save it and close that connection, then retry.",
-                        korean: "이전 자동 복원 방식의 Codex 연결은 이번 업데이트 전에 정상 종료가 필요합니다. 작업을 저장하고 해당 연결을 종료한 뒤 재시도해 주세요."))
+                    throw liveManagedCodexSessionError(policy: policy)
                 }
             }
         }

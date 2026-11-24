@@ -178,8 +178,18 @@ incarnation, epoch and role credentials; no boundary, card, selection or request
 `grant` returns `pending`; the Hook exits 0 silently and the MCP server, instead of exiting after a
 terminal bridge error, resolves a new grant and opens a new bridge. A grant for the retired scope is
 never reused (the MCP skips it and gives up after 60s if no new scope appears). Tool calls in the gap
-fail with `session_v2_bridge_not_registered`. App updates still wait for open launchers
-(`ClaudeRuntimePayloadUse`), and in-window `/resume`·`/clear` still retire the launch.
+fail with `session_v2_bridge_not_registered`. In-window `/resume`·`/clear` still retire the launch.
+
+App updates with open launchers (2026-11-24; source and source tests only, not built, installed or
+checked on real Claude windows). An app update no longer waits for open launchers: under the
+`keepSessionsOpen` update policy, outstanding `ClaudeRuntimePayloadUse` records do not block the
+replacement. Until this change, app updates waited for every open launcher. Design:
+[UPDATE_WITH_OPEN_SESSIONS_DESIGN.md](../../../features/UPDATE_WITH_OPEN_SESSIONS_DESIGN.md).
+Authentication did not change. Enrollment still requires the launcher and the service to have the
+same cdHash, so a launcher started before the update cannot enroll with the new service. Its
+reconnect attempts fail, and after five consecutive failures it ends the Blabee connection. The
+Claude conversation continues without Blabee until the window is reopened. Claude cards on screen
+and selections not yet delivered at the moment of the update are lost and are not resent.
 
 ## Bootstrap wire (local launcher socket only)
 

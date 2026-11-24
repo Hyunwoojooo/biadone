@@ -1,4 +1,3 @@
-#if BLABEE_JOURNAL_TEST_HARNESS
 import ClaudeCoreAdapter
 import CoordinatorSwift
 import Darwin
@@ -7,6 +6,7 @@ import Foundation
 import Testing
 @testable import BlabeeCoordinator
 
+#if BLABEE_JOURNAL_TEST_HARNESS
 @Suite("Installed Claude launcher", .petLanguage(.korean), .serialized)
 struct ClaudeInstalledLauncherTests {
     @Test("Observed enrollment preserves the native conversation while creating fresh authorities")
@@ -620,3 +620,44 @@ private final class InstalledLauncherFixture {
     }
 }
 #endif
+
+/// Outside the harness guard: the default Swift test command does not define
+/// BLABEE_JOURNAL_TEST_HARNESS, and these checks need no enrollment fixture or
+/// installed app.
+@Suite("Installed Claude launcher disconnect notice")
+struct ClaudeInstalledLauncherNoticeTests {
+    private let own = "sha256:" + String(repeating: "a", count: 64)
+    private let newer = "sha256:" + String(repeating: "b", count: 64)
+
+    private func notice(_ language: PetUILanguage, installed: String?) -> String {
+        PetL10n.$languageOverride.withValue(language) {
+            ClaudeInstalledLaunchConfiguration.disconnectNotice(ownRuntimeIdentity: own, installedRuntimeIdentity: installed)
+        }
+    }
+
+    @Test("The disconnect notice explains an update when the installed build differs")
+    func disconnectNoticeExplainsUpdate() {
+        #expect(notice(.korean, installed: newer)
+            == "Blabee가 업데이트됐습니다. 이 대화는 그대로 쓸 수 있습니다. 창을 다시 열면 Blabee에 다시 연결됩니다.\n")
+        #expect(notice(.english, installed: newer)
+            == "Blabee was updated. You can keep using this conversation. Reopen this window to reconnect Blabee.\n")
+    }
+
+    @Test("The disconnect notice is unchanged when the installed build is the same or unknown")
+    func disconnectNoticeUnchanged() {
+        for installed in [own, nil] {
+            #expect(notice(.korean, installed: installed) == "Blabee 연결이 종료됐습니다. Claude 작업은 계속 사용할 수 있습니다.\n")
+            #expect(notice(.english, installed: installed) == "The Blabee connection ended. You can continue working in Claude.\n")
+        }
+    }
+
+    @Test("A slow installed-build read is given up without holding the launcher")
+    func installedIdentityReadIsBounded() {
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let started = DispatchTime.now().uptimeNanoseconds
+        #expect(ClaudeInstalledLauncher.boundedIdentityRead(seconds: 0.05) { release.wait(); return "late" } == nil)
+        #expect(DispatchTime.now().uptimeNanoseconds - started < 2_000_000_000)
+        #expect(ClaudeInstalledLauncher.boundedIdentityRead(seconds: 5) { "read" } == "read")
+    }
+}

@@ -144,6 +144,108 @@ struct ClaudeRuntimePayloadUseTests {
         }
     }
 
+    @Test("Installation guard allowing outstanding uses tolerates records and still excludes new launches")
+    func installationGuardAllowingOutstandingUses() throws {
+        let fixture = try ClaudeRuntimePayloadFixture()
+        defer { fixture.cleanup() }
+        let store = fixture.storeRoot
+        let prepared = try fixture.prepare()
+        let first = try ClaudeRuntimePayloadUse.begin(prepared: prepared, runtimeIdentity: identity, storeRootURL: store)
+        var orphan: ClaudeRuntimePayloadUse? = try ClaudeRuntimePayloadUse.begin(prepared: prepared, runtimeIdentity: identity,
+                                                                               storeRootURL: store)
+        #expect(orphan != nil)
+        orphan = nil
+        let uses = store.appendingPathComponent("uses")
+        let recorded = try Set(FileManager.default.contentsOfDirectory(atPath: uses.path))
+        #expect(recorded.count == 2)
+        // The default guard, which runtime-copy cleanup relies on, still refuses any record.
+        #expect(throws: CoordinatorError("claude_runtime_in_use")) {
+            try ClaudeRuntimePayloadUse.acquireInstallationGuard(storeRootURL: store)
+        }
+        #expect(throws: CoordinatorError("claude_runtime_in_use")) {
+            try ClaudeRuntimePayloadUse.acquireInstallationGuard(storeRootURL: store, allowingOutstandingUses: false)
+        }
+        #expect(try probeClaudeAdmission(store) == 0)
+
+        let guardToken = try ClaudeRuntimePayloadUse.acquireInstallationGuard(storeRootURL: store, allowingOutstandingUses: true)
+        defer { guardToken.release() }
+        // The admission is exclusive for as long as the guard lives: no new
+        // launch, no second installer, no reader, from this or another process.
+        #expect(throws: (any Error).self) {
+            try ClaudeRuntimePayloadUse.begin(prepared: prepared, runtimeIdentity: identity, storeRootURL: store)
+        }
+        #expect(throws: (any Error).self) {
+            try ClaudeRuntimePayloadUse.acquireInstallationGuard(storeRootURL: store, allowingOutstandingUses: true)
+        }
+        #expect(ClaudeRuntimePayloadUse.inspect(storeRootURL: store) == .unavailable)
+        #expect(try probeClaudeAdmission(store) == 19)
+        // Accepting the records is not releasing them.
+        #expect(try Set(FileManager.default.contentsOfDirectory(atPath: uses.path)) == recorded)
+        guardToken.release()
+        #expect(try probeClaudeAdmission(store) == 0)
+        #expect(ClaudeRuntimePayloadUse.inspectForUpdate(storeRootURL: store) ==
+            .init(status: .inUse, outstandingUseCount: 2, referencedRuntimeIdentities: [identity]))
+        #expect(throws: CoordinatorError("claude_runtime_in_use")) {
+            try ClaudeRuntimePayloadUse.acquireInstallationGuard(storeRootURL: store)
+        }
+        try first.complete()
+        #expect(try FileManager.default.contentsOfDirectory(atPath: uses.path).count == 1)
+
+        // Prior-boot recovery still runs under the relaxed guard, and only on a proven later boot.
+        let bootA = "11111111-1111-4111-8111-111111111111", bootB = "22222222-2222-4222-8222-222222222222"
+        let restarted = try ClaudeRuntimePayloadFixture()
+        defer { restarted.cleanup() }
+        _ = try ClaudeRuntimePayloadUse.begin(prepared: restarted.prepare(), runtimeIdentity: identity,
+            storeRootURL: restarted.storeRoot, bootSessionID: { bootA })
+        let restartedUses = restarted.storeRoot.appendingPathComponent("uses")
+        try ClaudeRuntimePayloadUse.acquireInstallationGuard(storeRootURL: restarted.storeRoot, bootSessionID: { bootA },
+            allowingOutstandingUses: true).release()
+        #expect(try FileManager.default.contentsOfDirectory(atPath: restartedUses.path).count == 1)
+        try ClaudeRuntimePayloadUse.acquireInstallationGuard(storeRootURL: restarted.storeRoot, bootSessionID: { bootB },
+            allowingOutstandingUses: true).release()
+        #expect(try FileManager.default.contentsOfDirectory(atPath: restartedUses.path).isEmpty)
+    }
+
+    @Test("Installation guard allowing outstanding uses still fails on a malformed record",
+          arguments: ["corrupt", "unknown", "partial", "symlink", "hardlink", "mode"])
+    func installationGuardAllowingOutstandingUsesRejectsMalformedRecord(kind: String) throws {
+        let fixture = try ClaudeRuntimePayloadFixture()
+        defer { fixture.cleanup() }
+        let store = fixture.storeRoot
+        _ = try ClaudeRuntimePayloadUse.begin(prepared: fixture.prepare(), runtimeIdentity: identity, storeRootURL: store)
+        let uses = store.appendingPathComponent("uses")
+        let name = try #require(FileManager.default.contentsOfDirectory(atPath: uses.path).first)
+        let path = uses.appendingPathComponent(name)
+        // The intact record alone is accepted.
+        try ClaudeRuntimePayloadUse.acquireInstallationGuard(storeRootURL: store, allowingOutstandingUses: true).release()
+        let original = try Data(contentsOf: path)
+        switch kind {
+        case "corrupt": try Data("{}".utf8).write(to: path)
+        case "unknown": try Data().write(to: uses.appendingPathComponent(".registering-interrupted"))
+        case "partial":
+            // A registration interrupted before publication is not a readable record.
+            let partial = uses.appendingPathComponent(".registering-" + UUID().uuidString.lowercased())
+            try Data("{\"schema_version\":".utf8).write(to: partial)
+            #expect(chmod(partial.path, 0o600) == 0)
+        case "symlink":
+            let outside = fixture.container.appendingPathComponent("outside-record")
+            try FileManager.default.moveItem(at: path, to: outside)
+            try FileManager.default.createSymbolicLink(at: path, withDestinationURL: outside)
+        case "hardlink": #expect(link(path.path, fixture.container.appendingPathComponent("record-link").path) == 0)
+        default: #expect(chmod(path.path, 0o644) == 0)
+        }
+        // Unreadable evidence is refused as unavailable, not as "in use", and
+        // the failed attempt leaves neither a held lock nor a changed record.
+        #expect(throws: CoordinatorError("claude_runtime_unavailable")) {
+            try ClaudeRuntimePayloadUse.acquireInstallationGuard(storeRootURL: store, allowingOutstandingUses: true)
+        }
+        #expect(try probeClaudeAdmission(store) == 0)
+        #expect(ClaudeRuntimePayloadUse.inspect(storeRootURL: store) == .unavailable)
+        if kind == "unknown" || kind == "partial" || kind == "hardlink" || kind == "mode" {
+            #expect(try Data(contentsOf: path) == original)
+        }
+    }
+
     @Test("Concurrent begin and installation have one winner and no admission gap")
     func simultaneousAdmission() throws {
         let fixture = try ClaudeRuntimePayloadFixture()

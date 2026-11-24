@@ -59,7 +59,26 @@ enum ClaudeInstalledLauncher {
     static func run(_ options: Options) throws -> Int32 {
         try supervise(options, prepare: prepareInstalledRuntime, connect: { try ClaudeInstalledOwnerConnection.connect(ownerSocketPath: $0.ownerSocketPath,
             runtimeIdentity: $0.runtimeIdentity, canonicalCWD: $0.cwd.path, channelSource: $0.channelSource,
-            observedSession: $1) })
+            observedSession: $1) }, installedRuntimeIdentity: installedRuntimeIdentity)
+    }
+
+    /// The build now installed, read only to word the disconnect notice.
+    /// Validating the app signature takes about 0.1 s. A missing or invalid
+    /// app, or a read slower than one second, is `nil`, which keeps the plain
+    /// notice. Nothing is thrown or retried.
+    private static func installedRuntimeIdentity() -> String? {
+        boundedIdentityRead(seconds: 1) {
+            OperationalRuntimeIdentity.installedIdentity(forExecutable: AppInstallationService.productionDestinationURL
+                .appendingPathComponent(AppRuntimeUseLease.executablePath))
+        }
+    }
+
+    /// Runs `read` off the calling thread and waits at most `seconds`, so the
+    /// supervisor loop cannot be held by it. A late result is dropped.
+    static func boundedIdentityRead(seconds: Double, _ read: @escaping @Sendable () -> String?) -> String? {
+        let pending = ClaudeInstalledIdentityRead()
+        DispatchQueue.global(qos: .userInitiated).async { pending.finish(read()) }
+        return pending.wait(seconds: seconds)
     }
 
     #if BLABEE_JOURNAL_TEST_HARNESS
@@ -68,7 +87,7 @@ enum ClaudeInstalledLauncher {
     static func runTesting(_ options: Options) throws -> Int32 {
         try supervise(options, prepare: { ($0, nil) }, connect: { try ClaudeInstalledOwnerConnection.connectTesting(ownerSocketPath: $0.ownerSocketPath,
             runtimeIdentity: $0.runtimeIdentity, canonicalCWD: $0.cwd.path, channelSource: $0.channelSource,
-            observedSession: $1) })
+            observedSession: $1) }, installedRuntimeIdentity: { nil })
     }
 
     /// The source/signature qualification is replaced only in this compiled
@@ -78,16 +97,20 @@ enum ClaudeInstalledLauncher {
             try prepareRuntime($0, runtimeRoot: $0.payloadRoot.deletingLastPathComponent(), storeRoot: storeRootURL)
         }, connect: { try ClaudeInstalledOwnerConnection.connectTesting(ownerSocketPath: $0.ownerSocketPath,
             runtimeIdentity: $0.runtimeIdentity, canonicalCWD: $0.cwd.path, channelSource: $0.channelSource,
-            observedSession: $1) })
+            observedSession: $1) }, installedRuntimeIdentity: { nil })
     }
     #endif
 
+    /// The test entrypoints pass no installed identity: their fixture identity
+    /// is not a build, and a test must not read the app installed on this Mac.
     private static func supervise(_ options: Options,
                                    prepare: (Options) throws -> (Options, ClaudeRuntimePayloadUse?),
-                                   connect: @escaping @Sendable (Options, ClaudeInstalledOwnerConnection.ObservedSession?) throws -> ClaudeInstalledOwnerConnection) throws -> Int32 {
+                                   connect: @escaping @Sendable (Options, ClaudeInstalledOwnerConnection.ObservedSession?) throws -> ClaudeInstalledOwnerConnection,
+                                   installedRuntimeIdentity: () -> String?) throws -> Int32 {
         var spawnAttempted = false
         do {
             return try superviseChild(options, prepare: prepare, connect: connect,
+                                      installedRuntimeIdentity: installedRuntimeIdentity,
                                       willSpawn: { spawnAttempted = true })
         } catch {
             if options.observeSession && !spawnAttempted { throw PreSpawnFailure() }
@@ -98,6 +121,7 @@ enum ClaudeInstalledLauncher {
     private static func superviseChild(_ options: Options,
                                    prepare: (Options) throws -> (Options, ClaudeRuntimePayloadUse?),
                                    connect: @escaping @Sendable (Options, ClaudeInstalledOwnerConnection.ObservedSession?) throws -> ClaudeInstalledOwnerConnection,
+                                   installedRuntimeIdentity: () -> String?,
                                    willSpawn: () -> Void) throws -> Int32 {
         let terminal = try ClaudeInstalledTerminal()
         defer { terminal.restore() }
@@ -114,7 +138,7 @@ enum ClaudeInstalledLauncher {
             if ownedChild == nil || ownedChild?.isReaped == true {
                 do { try payloadUse?.complete() }
                 catch {
-                    FileHandle.standardError.write(Data(PetL10n.text("Unable to confirm that the Blabee executable is no longer in use. The next update may be deferred.\n", korean: "Blabee 실행 파일 사용 종료를 확인하지 못했습니다. 다음 업데이트가 보류될 수 있습니다.\n").utf8))
+                    FileHandle.standardError.write(Data(PetL10n.text("Unable to confirm that the Blabee executable is no longer in use. Cleanup of the previous connection runtime may be delayed.\n", korean: "Blabee 실행 파일 사용 종료를 확인하지 못했습니다. 이전 연결 실행 사본의 정리가 늦어질 수 있습니다.\n").utf8))
                 }
             }
         }
@@ -220,7 +244,8 @@ enum ClaudeInstalledLauncher {
                 terminationDeadline = nil
             }
             if terminal.ownsForeground(childPID: child.pid), state.takeNotice() {
-                terminal.writeDisconnectNotice()
+                terminal.writeDisconnectNotice(ClaudeInstalledLaunchConfiguration.disconnectNotice(
+                    ownRuntimeIdentity: options.runtimeIdentity, installedRuntimeIdentity: installedRuntimeIdentity()))
             }
             usleep(20_000)
         }
@@ -414,6 +439,18 @@ private final class ClaudeInstalledDisconnectState: @unchecked Sendable {
             guard disconnected, !notified else { return false }
             notified = true; return true
         }
+    }
+}
+
+/// One read whose caller stops waiting after a limit. The reading thread may
+/// finish later; its result is then never observed.
+private final class ClaudeInstalledIdentityRead: @unchecked Sendable {
+    private let lock = NSLock()
+    private let finished = DispatchSemaphore(value: 0)
+    private var value: String?
+    func finish(_ identity: String?) { lock.withLock { value = identity }; finished.signal() }
+    func wait(seconds: Double) -> String? {
+        finished.wait(timeout: .now() + seconds) == .success ? lock.withLock { value } : nil
     }
 }
 
@@ -638,12 +675,12 @@ private final class ClaudeInstalledTerminal {
         let current = tcgetpgrp(STDIN_FILENO)
         return current == group || current == childPID
     }
-    func writeDisconnectNotice() {
+    func writeDisconnectNotice(_ notice: String) {
         // A TOSTOP-enabled terminal must not suspend the owner merely because
         // its own foreground child is running. Defer notices while another job
         // owns the terminal; never change the user's termios flags.
         try? Self.withTTOUBlocked {
-            FileHandle.standardError.write(Data(PetL10n.text("The Blabee connection ended. You can continue working in Claude.\n", korean: "Blabee 연결이 종료됐습니다. Claude 작업은 계속 사용할 수 있습니다.\n").utf8))
+            FileHandle.standardError.write(Data(notice.utf8))
         }
     }
     func handOff(to pid: pid_t, restoring saved: termios? = nil) throws {

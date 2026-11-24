@@ -14,7 +14,8 @@ private func updateSession(_ number: Int, state: UpdateManagedSessionState = .ru
 
 private func updateJournalFixture(sessions: [UpdateManagedSession] = [updateSession(1), updateSession(2)],
                                   preservingConnections: Bool = false,
-                                  userConfirmedClosure: Bool = false) throws -> AppUpdateJournal {
+                                  userConfirmedClosure: Bool = false,
+                                  keepingSessionsOpen: Bool = false) throws -> AppUpdateJournal {
     let version = try #require(PetAppUpdateVersion(version: "0.1.0", build: "41"))
     let name = AppUpdateDownloadPolicy.diskImageName(version)
     let base = URL(string: "https://github.com/test/Blabee/releases/download/blabee-v0.1.0+build.41/")!
@@ -27,12 +28,14 @@ private func updateJournalFixture(sessions: [UpdateManagedSession] = [updateSess
         applicationURL: root.appendingPathComponent("Blabee.app"), diskImageURL: root.appendingPathComponent(name),
         sha256: String(repeating: "b", count: 64), runtimeIdentity: updateNewIdentity)
     let jobID = UUID().uuidString.lowercased()
-    let helper = preservingConnections || userConfirmedClosure ? "helper-runtime-\(jobID)/Blabee.app" : "helper-runtime/Blabee.app"
-    return AppUpdateJournal(schema: userConfirmedClosure ? 3 : (preservingConnections ? 2 : 1), jobID: jobID, nonce: UUID().uuidString.lowercased(),
+    let schemaThree = userConfirmedClosure || keepingSessionsOpen
+    let helper = preservingConnections || schemaThree ? "helper-runtime-\(jobID)/Blabee.app" : "helper-runtime/Blabee.app"
+    return AppUpdateJournal(schema: schemaThree ? 3 : (preservingConnections ? 2 : 1), jobID: jobID, nonce: UUID().uuidString.lowercased(),
         parentPID: getpid(), parentStartTime: 1, createdAt: Date(),
         previousIdentity: updateOldIdentity, candidateIdentity: updateNewIdentity,
         download: try .init(prepared), helperApplicationURL: root.appendingPathComponent(helper, isDirectory: true),
-        phase: .waitingForExit, sessions: sessions.map { .init(value: $0) }, updatedAt: Date())
+        phase: .waitingForExit, sessions: sessions.map { .init(value: $0) }, updatedAt: Date(),
+        sessionsStayOpen: keepingSessionsOpen ? true : nil)
 }
 
 @MainActor
@@ -377,6 +380,59 @@ struct AppUpdateTransactionTests {
         #expect(!fixture.records.contains { $0.phase == .succeeded })
         #expect(!fixture.events.contains("open:old"))
     }
+
+    @Test("Keeping sessions open reports that conversations were not closed")
+    func keepingSessionsOpenSucceeds() async throws {
+        let fixture = UpdateTransactionFixture()
+        fixture.current = [updateSession(1, state: .busy), updateSession(3, state: .starting)]
+        let journal = try updateJournalFixture(sessions: [], keepingSessionsOpen: true)
+        try journal.requireValid()
+        let result = await AppUpdateTransactionEngine(effects: fixture.effects).execute(journal)
+        #expect(result.phase == .succeeded && result.sessions.isEmpty)
+        #expect(fixture.events == ["verify", "preserve-preflight", "verify", "preserve-preflight", "install", "open:new", "health:new"])
+        #expect(fixture.connectionPolicies == [.keepSessionsOpen, .keepSessionsOpen])
+        #expect(fixture.claudeCheckCount == 0)
+        #expect(result.detail == "Blabee를 업데이트했습니다. 열려 있던 대화는 종료하지 않았습니다. 업데이트 전에 연 Claude 창은 다시 열면 Blabee에 연결됩니다.")
+        #expect(fixture.records.allSatisfy { $0.connectionPolicy == .keepSessionsOpen })
+        let english = await PetL10n.$languageOverride.withValue(.english) {
+            await AppUpdateTransactionEngine(effects: UpdateTransactionFixture().effects).execute(journal)
+        }
+        #expect(english.detail == "Blabee was updated. Open conversations were not closed. Claude windows opened before the update reconnect to Blabee when you reopen them.")
+    }
+
+    @Test("Keeping sessions open still requires the readiness rechecks and a healthy new service")
+    func keepingSessionsOpenFailsClosed() async throws {
+        for blockedCheck in [1, 2] {
+            let fixture = UpdateTransactionFixture(); fixture.blockedPreservedCheck = blockedCheck
+            let result = await AppUpdateTransactionEngine(effects: fixture.effects)
+                .execute(try updateJournalFixture(sessions: [], keepingSessionsOpen: true))
+            #expect(result.phase == .failed)
+            #expect(!fixture.events.contains("install"))
+            #expect(!fixture.events.contains { $0.hasPrefix("pause:") || $0.hasPrefix("resume:") })
+        }
+        let unhealthy = UpdateTransactionFixture(); unhealthy.failServiceHealth = true
+        let published = await AppUpdateTransactionEngine(effects: unhealthy.effects)
+            .execute(try updateJournalFixture(sessions: [], keepingSessionsOpen: true))
+        #expect(published.phase == .recoveryRequired && unhealthy.identity == updateNewIdentity)
+        #expect(!unhealthy.records.contains { $0.phase == .succeeded })
+        #expect(!unhealthy.events.contains("open:old"))
+    }
+
+    @Test("A keepSessionsOpen record grants no pause or resume authority and is never replayed")
+    func keepingSessionsOpenRejectsSessionEffectsAndReplay() async throws {
+        let withSessions = UpdateTransactionFixture()
+        let journal = try updateJournalFixture(keepingSessionsOpen: true)
+        #expect(throws: AppUpdateTransactionError.invalidJournal) { try journal.requireValid() }
+        let rejected = await AppUpdateTransactionEngine(effects: withSessions.effects).execute(journal)
+        #expect(rejected.phase == .recoveryRequired && withSessions.events.isEmpty)
+        for phase in [AppUpdateJournal.Phase.ready, .installing, .published] {
+            let fixture = UpdateTransactionFixture()
+            var interrupted = try updateJournalFixture(sessions: [], keepingSessionsOpen: true)
+            interrupted.phase = phase
+            let result = await AppUpdateTransactionEngine(effects: fixture.effects).execute(interrupted)
+            #expect(result.phase == .recoveryRequired && fixture.events.isEmpty)
+        }
+    }
 }
 
 @Suite("Updated app service health", .petLanguage(.korean)) @MainActor
@@ -597,6 +653,49 @@ struct AppUpdateSafePointTests {
         let request = try AppUpdateAdmissionGate.acquireRequest(directoryURL: root)
         request.release()
     }
+
+    @Test("The update helper's readiness timeout keeps the last blocking reason")
+    func helperReadinessTimeoutKeepsReason() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp/blabee-update-gate-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let timeout = "30초 안에 업데이트 확인을 마치지 못했습니다. 앱은 교체하지 않았습니다. 아래 원인을 확인한 뒤 다시 시도해 주세요."
+        // A card appears while the helper prepares, then an approval.
+        let card = "Blabee에 남은 선택을 처리하거나 건너뛴 뒤 업데이트합니다. 패널을 닫는 것만으로는 처리되지 않습니다."
+        let approval = "대기 중인 승인과 응답 전달이 끝난 뒤 업데이트합니다."
+        var checks = 0
+        var clock: TimeInterval = 0
+        var failure: (any Error)?
+        do {
+            let admission = try await AppUpdateHelper.acquireAdmissionWhenReady(candidateApplicationURL: candidate,
+                acquire: { try AppUpdateAdmissionGate.acquireForUpdate(directoryURL: root) },
+                waiter: .init(requireReady: { _ in
+                    checks += 1
+                    throw AppUpdateTransitionError.waiting(checks == 1 ? card : approval)
+                }, uptime: { clock }, sleep: { duration in
+                    #expect(duration == .milliseconds(500))
+                    clock += 10
+                }))
+            admission.release()
+            Issue.record("A helper that never became ready must not hold update admission")
+        } catch { failure = error }
+        // AppUpdateHelper.run stores exactly this text as the failed record's
+        // detail, and the app shows that detail.
+        let recorded = AppUpdateTransactionEngine.message(try #require(failure))
+        #expect(recorded == timeout + "\n" + approval)
+        // Still the waiter's own 30 seconds, with no extra attempt.
+        #expect(checks == 4 && clock == 30)
+        // Nothing is left fenced for the approval the user still has to answer.
+        let request = try AppUpdateAdmissionGate.acquireRequest(directoryURL: root)
+        request.release()
+
+        // Other failures are passed on unchanged.
+        await #expect(throws: AppUpdateTransitionError.unverified) {
+            _ = try await AppUpdateHelper.acquireAdmissionWhenReady(candidateApplicationURL: candidate,
+                acquire: { try AppUpdateAdmissionGate.acquireForUpdate(directoryURL: root) },
+                waiter: .init(requireReady: { _ in throw AppUpdateTransitionError.unverified },
+                    sleep: { _ in Issue.record("A permanent failure must not wait") }))
+        }
+    }
 }
 
 private actor UpdatePreparationFixture {
@@ -621,10 +720,32 @@ private actor UpdatePreparationFixture {
     func cleanup() { cleanups += 1 }
 }
 
+/// Stands in for the live open-session inspection, which reads the user's real
+/// Claude use records and runtime store and must never run in a test.
+private actor OpenSessionInspectionProbe {
+    private let result: AppUpdateOpenSessionSummary?
+    private let held: Bool
+    private var continuation: CheckedContinuation<Void, Never>?
+    private(set) var candidates: [URL] = []
+    private(set) var returned = 0
+
+    init(result: AppUpdateOpenSessionSummary?, held: Bool = false) { self.result = result; self.held = held }
+    var isWaiting: Bool { continuation != nil }
+    func inspect(_ candidate: URL) async -> AppUpdateOpenSessionSummary? {
+        candidates.append(candidate)
+        if held { await withCheckedContinuation { continuation = $0 } }
+        returned += 1
+        return result
+    }
+    func finish() { continuation?.resume(); continuation = nil }
+}
+
 @Suite("Preserving update controller", .petLanguage(.korean)) @MainActor
 struct AppUpdatePreservingControllerTests {
     private func fixture(waiter: AppUpdateSafePointWaiter = .init(requireReady: { _ in }),
                          closedWaiter: AppUpdateSafePointWaiter = .init(requireReady: { _ in }),
+                         openWaiter: AppUpdateSafePointWaiter = .init(requireReady: { _ in }),
+                         inspect: @escaping @Sendable (URL) async -> AppUpdateOpenSessionSummary? = { _ in nil },
                          helper: ((AppUpdatePreparedDownload, AppUpdateConnectionPolicy) async throws -> Void)? = nil,
                          terminate: @escaping () -> Void = {}) throws
         -> (AppUpdateTransactionController, UpdatePreparationFixture, PetAppUpdateRelease) {
@@ -635,6 +756,8 @@ struct AppUpdatePreservingControllerTests {
             store: .init(rootURL: download.workRootURL.appendingPathComponent("unused-journal")),
             safePointWaiter: waiter,
             closedSessionsWaiter: closedWaiter,
+            openSessionsWaiter: openWaiter,
+            inspectOpenSessions: inspect,
             prepareDownload: { _ in try await preparation.prepare() },
             cleanupDownload: { _ in await preparation.cleanup() },
             installedVersion: { (version: current, identity: updateOldIdentity) },
@@ -770,6 +893,164 @@ struct AppUpdatePreservingControllerTests {
         #expect(inspections == 1 && staged == 0 && terminations == 0)
         #expect(controller.detail.contains("확인하지 못해"))
     }
+
+    @Test("Keeping sessions open writes a schema 3 record with sessionsStayOpen and uses its own waiter")
+    func keepingSessionsOpenStartsOneHelper() async throws {
+        var checked: [URL] = []
+        var staged = 0
+        var terminations = 0
+        var observed: [String] = []
+        var observe: () -> Void = {}
+        let other = AppUpdateSafePointWaiter(requireReady: { _ in
+            Issue.record("Only the keep-sessions-open waiter may run")
+        })
+        let (controller, preparation, release) = try fixture(waiter: other, closedWaiter: other,
+            openWaiter: .init(requireReady: { checked.append($0); observe() }),
+            helper: { _, policy in
+                #expect(policy == .keepSessionsOpen)
+                staged += 1
+            }, terminate: { terminations += 1 })
+        observe = { observed.append("\(controller.phase)|\(controller.detail)") }
+        controller.startInteractivePreparation(release)
+        while controller.phase != .review { await Task.yield() }
+        #expect(checked.isEmpty && staged == 0 && terminations == 0)
+        controller.installKeepingSessionsOpen()
+        controller.installKeepingSessionsOpen()
+        while controller.phase != .updating { await Task.yield() }
+        #expect(checked == [preparation.download.applicationURL])
+        #expect(observed == ["waitingForSafePoint|미처리 요청을 확인합니다. 열려 있는 대화는 그대로 두고, 검사를 통과하면 Blabee가 자동으로 재시작합니다."])
+        #expect(staged == 1 && terminations == 1)
+        #expect(!controller.canCancel)
+
+        // The record the live path saves before it starts the helper.
+        let download = try updateJournalFixture(sessions: [], keepingSessionsOpen: true).download
+        func record(_ policy: AppUpdateConnectionPolicy) -> AppUpdateJournal {
+            let jobID = UUID().uuidString.lowercased()
+            return .init(policy: policy, jobID: jobID, nonce: UUID().uuidString.lowercased(), parentPID: getpid(),
+                parentStartTime: 1, previousIdentity: updateOldIdentity, candidateIdentity: updateNewIdentity,
+                download: download,
+                helperApplicationURL: download.workRootURL.appendingPathComponent("helper-runtime-\(jobID)/Blabee.app"),
+                now: Date())
+        }
+        let keeping = record(.keepSessionsOpen)
+        try keeping.requireValid()
+        #expect(keeping.schema == 3 && keeping.sessionsStayOpen == true && keeping.sessions.isEmpty)
+        #expect(keeping.phase == .prepared && keeping.connectionPolicy == .keepSessionsOpen)
+        let confirmed = record(.userConfirmedSessionClosure)
+        try confirmed.requireValid()
+        #expect(confirmed.schema == 3 && confirmed.sessionsStayOpen == nil)
+        #expect(confirmed.connectionPolicy == .userConfirmedSessionClosure)
+        let preserving = record(.preserve)
+        try preserving.requireValid()
+        #expect(preserving.schema == 2 && preserving.sessionsStayOpen == nil && preserving.connectionPolicy == .preserve)
+    }
+
+    @Test("Keeping sessions open waits without a time limit on an identified blocker")
+    func keepingSessionsOpenWaitsForIdentifiedBlocker() async throws {
+        let blocker = "대기 중인 승인과 응답 전달이 끝난 뒤 업데이트합니다."
+        var attempts = 0
+        var staged = 0
+        var clock: TimeInterval = 0
+        var observed: [String] = []
+        var observe: () -> Void = {}
+        let (controller, _, release) = try fixture(openWaiter: .init(requireReady: { _ in
+            attempts += 1
+            if attempts < 4 { throw AppUpdateTransitionError.waiting(blocker) }
+        }, uptime: { clock }, sleep: { duration in
+            #expect(duration == .seconds(2))
+            observe()
+            clock += 20
+        }), helper: { _, policy in
+            #expect(policy == .keepSessionsOpen)
+            staged += 1
+        })
+        observe = {
+            observed.append("\(controller.phase)|\(controller.detail)|\(controller.canCancel)|\(controller.canPrepareConnectionRecovery)")
+        }
+        await controller.prepare(release)
+        #expect(try await controller.beginInstallation(policy: .keepSessionsOpen))
+        // Three 20-second waits pass the waiter's 30-second budget twice over.
+        #expect(attempts == 4 && clock == 60 && staged == 1)
+        #expect(observed == Array(repeating: "waitingForSafePoint|\(blocker)|true|true", count: 3))
+        #expect(controller.phase == .updating)
+
+        // A service that does not answer is not an identified user action.
+        var transportAttempts = 0
+        var transportClock: TimeInterval = 0
+        let (bounded, _, boundedRelease) = try fixture(openWaiter: .init(requireReady: { _ in
+            transportAttempts += 1; throw AppUpdateTransitionError.serviceUnavailable
+        }, uptime: { transportClock }, sleep: { _ in transportClock += 20 }),
+            helper: { _, _ in Issue.record("An update that timed out must not start its helper") })
+        await bounded.prepare(boundedRelease)
+        await #expect(throws: AppUpdateTransactionError.safePointTimedOut) {
+            _ = try await bounded.beginInstallation(policy: .keepSessionsOpen)
+        }
+        #expect(transportAttempts == 3 && transportClock == 40)
+        #expect(bounded.phase == .deferred && bounded.canBeginInstallation)
+    }
+
+    @Test("Review no longer asks to close sessions and publishes the open-session summary")
+    func reviewPublishesOpenSessionSummary() async throws {
+        let summary = AppUpdateOpenSessionSummary(claudeConnectionCount: 13, mayNeedReopenForCodex: true)
+        let probe = OpenSessionInspectionProbe(result: summary)
+        let (controller, preparation, release) = try fixture(inspect: { await probe.inspect($0) })
+        #expect(controller.openSessionSummary == nil)
+        await controller.prepare(release)
+        #expect(controller.phase == .review && controller.canBeginInstallation)
+        #expect(controller.detail == "다운로드 검증을 마쳤습니다.")
+        while controller.openSessionSummary == nil { await Task.yield() }
+        #expect(controller.openSessionSummary == summary)
+        #expect(controller.phase == .review && controller.canBeginInstallation)
+        // Asked once, about the downloaded candidate, and never polled.
+        for _ in 0..<20 { await Task.yield() }
+        #expect(await probe.candidates == [preparation.download.applicationURL])
+        await controller.cancel()
+        #expect(controller.openSessionSummary == nil)
+
+        try await PetL10n.$languageOverride.withValue(.english) {
+            let (english, _, englishRelease) = try fixture()
+            await english.prepare(englishRelease)
+            #expect(english.detail == "The download is verified.")
+        }
+    }
+
+    @Test("A slow or failed open-session inspection never delays the review or outlives its update")
+    func openSessionInspectionIsAdvisory() async throws {
+        // No summary: the review is still reached and the update can start at once.
+        var staged = 0
+        let (failing, _, release) = try fixture(inspect: { _ in nil }, helper: { _, _ in staged += 1 })
+        failing.startInteractivePreparation(release)
+        while failing.phase != .review { await Task.yield() }
+        failing.installKeepingSessionsOpen()
+        while failing.phase != .updating { await Task.yield() }
+        #expect(failing.openSessionSummary == nil && staged == 1)
+
+        // Still pending: the review does not wait for it, and neither does the button.
+        let summary = AppUpdateOpenSessionSummary(claudeConnectionCount: 2, mayNeedReopenForCodex: false)
+        let pending = OpenSessionInspectionProbe(result: summary, held: true)
+        let (waiting, _, waitingRelease) = try fixture(inspect: { await pending.inspect($0) },
+            helper: { _, _ in staged += 1 })
+        waiting.startInteractivePreparation(waitingRelease)
+        while !(await pending.isWaiting) { await Task.yield() }
+        #expect(waiting.phase == .review && waiting.canBeginInstallation && waiting.openSessionSummary == nil)
+        waiting.installKeepingSessionsOpen()
+        while waiting.phase != .updating { await Task.yield() }
+        #expect(staged == 2 && waiting.openSessionSummary == nil)
+        await pending.finish()
+        while waiting.openSessionSummary == nil { await Task.yield() }
+        #expect(waiting.openSessionSummary == summary && waiting.phase == .updating)
+
+        // Answered after the update was cancelled: the late summary is dropped.
+        let late = OpenSessionInspectionProbe(result: summary, held: true)
+        let (cancelled, _, cancelledRelease) = try fixture(inspect: { await late.inspect($0) })
+        cancelled.startInteractivePreparation(cancelledRelease)
+        while !(await late.isWaiting) { await Task.yield() }
+        cancelled.cancelInteractiveUpdate()
+        await late.finish()
+        while await late.returned == 0 { await Task.yield() }
+        for _ in 0..<20 { await Task.yield() }
+        #expect(cancelled.phase == .idle && cancelled.openSessionSummary == nil)
+    }
 }
 
 @Suite("Private update journal", .petLanguage(.korean))
@@ -870,6 +1151,117 @@ struct AppUpdateJournalTests {
         }
         #expect(throws: AppUpdateTransactionError.invalidJournal) {
             _ = try store.journalURL("../../Applications/Blabee.app")
+        }
+    }
+
+    private func storedObject(_ store: AppUpdateJournalStore, _ jobID: String) throws -> [String: Any] {
+        try #require(JSONSerialization.jsonObject(with: Data(contentsOf: store.journalURL(jobID))) as? [String: Any])
+    }
+
+    /// Replaces a stored record's bytes in place, as another build would have
+    /// written them. The file keeps its owner-only mode and single link.
+    private func writeStored(_ object: [String: Any], _ store: AppUpdateJournalStore, _ jobID: String) throws {
+        try JSONSerialization.data(withJSONObject: object).write(to: store.journalURL(jobID))
+    }
+
+    @Test("Schema 3 without sessionsStayOpen reads as user-confirmed closure")
+    func schemaThreeWithoutFlag() throws {
+        let (root, store) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let confirmed = try updateJournalFixture(sessions: [], userConfirmedClosure: true)
+        try store.save(confirmed)
+        // Exactly the keys a build without keepSessionsOpen writes for this record.
+        let object = try storedObject(store, confirmed.jobID)
+        #expect(object["schema"] as? Int == 3)
+        #expect(Set(object.keys) == ["schema", "jobID", "nonce", "parentPID", "parentStartTime", "createdAt",
+            "previousIdentity", "candidateIdentity", "download", "helperApplicationURL", "phase", "sessions",
+            "detail", "updatedAt"])
+        let loaded = try store.load(jobID: confirmed.jobID, nonce: confirmed.nonce)
+        #expect(loaded == confirmed && loaded.sessionsStayOpen == nil)
+        #expect(loaded.connectionPolicy == .userConfirmedSessionClosure && loaded.preservesConnections)
+        #expect(loaded.installationConnectionPolicy == .preserve)
+    }
+
+    @Test("sessionsStayOpen reads as keepSessionsOpen and is encoded only when true")
+    func keepSessionsOpenRoundtrip() throws {
+        let (root, store) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let keeping = try updateJournalFixture(sessions: [], keepingSessionsOpen: true)
+        try store.save(keeping)
+        let loaded = try store.load(jobID: keeping.jobID, nonce: keeping.nonce)
+        #expect(loaded == keeping && loaded.schema == 3 && loaded.sessionsStayOpen == true)
+        #expect(loaded.connectionPolicy == .keepSessionsOpen && loaded.preservesConnections && loaded.sessions.isEmpty)
+        #expect(loaded.installationConnectionPolicy == .keepSessionsOpen)
+        #expect(loaded.helperApplicationURL.path.contains("helper-runtime-\(loaded.jobID)/Blabee.app"))
+        let stored = try storedObject(store, keeping.jobID)
+        #expect(stored["schema"] as? Int == 3 && stored["sessionsStayOpen"] as? Bool == true)
+        for other in [try updateJournalFixture(), try updateJournalFixture(sessions: [], preservingConnections: true),
+                      try updateJournalFixture(sessions: [], userConfirmedClosure: true)] {
+            try store.save(other)
+            #expect(try storedObject(store, other.jobID)["sessionsStayOpen"] == nil)
+            let restored = try store.load(jobID: other.jobID)
+            #expect(restored.connectionPolicy != .keepSessionsOpen)
+            #expect(restored.installationConnectionPolicy == .preserve)
+        }
+    }
+
+    @Test("A keepSessionsOpen record stays valid after the key is dropped")
+    func keepSessionsOpenFlagDropped() throws {
+        let (root, store) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for phase in [AppUpdateJournal.Phase.succeeded, .waitingForExit] {
+            var keeping = try updateJournalFixture(sessions: [], keepingSessionsOpen: true)
+            keeping.phase = phase
+            try store.save(keeping)
+            // What remains for a build that does not know the key.
+            var object = try storedObject(store, keeping.jobID)
+            let removed = object.removeValue(forKey: "sessionsStayOpen")
+            #expect(removed as? Bool == true)
+            try writeStored(object, store, keeping.jobID)
+            let loaded = try store.load(jobID: keeping.jobID, nonce: keeping.nonce)
+            var expected = keeping
+            expected.sessionsStayOpen = nil
+            #expect(loaded == expected)
+            #expect(loaded.connectionPolicy == .userConfirmedSessionClosure && loaded.preservesConnections)
+            #expect(loaded.installationConnectionPolicy == .preserve)
+            #expect(try store.latest() == expected)
+            try store.save(loaded)
+        }
+    }
+
+    @Test("sessionsStayOpen is rejected on schemas 1 and 2 and when false")
+    func misplacedSessionsStayOpen() throws {
+        let (root, store) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var invalid: [AppUpdateJournal] = []
+        for flag in [true, false] {
+            var legacy = try updateJournalFixture()
+            legacy.sessionsStayOpen = flag
+            var preserving = try updateJournalFixture(sessions: [], preservingConnections: true)
+            preserving.sessionsStayOpen = flag
+            invalid += [legacy, preserving]
+        }
+        var declined = try updateJournalFixture(sessions: [], userConfirmedClosure: true)
+        declined.sessionsStayOpen = false
+        invalid.append(declined)
+        for journal in invalid {
+            #expect(throws: AppUpdateTransactionError.invalidJournal) { try journal.requireValid() }
+            #expect(throws: AppUpdateTransactionError.invalidJournal) { try store.save(journal) }
+            #expect(journal.connectionPolicy != .keepSessionsOpen)
+            #expect(journal.installationConnectionPolicy == .preserve)
+        }
+        #expect(!FileManager.default.fileExists(atPath: root.path))
+
+        // The same values arriving in a stored file are refused when read.
+        for (schemaThree, flag) in [(false, true), (false, false), (true, false)] {
+            let valid = try updateJournalFixture(sessions: [], preservingConnections: !schemaThree,
+                                                 userConfirmedClosure: schemaThree)
+            try store.save(valid)
+            var object = try storedObject(store, valid.jobID)
+            object["sessionsStayOpen"] = flag
+            try writeStored(object, store, valid.jobID)
+            #expect(throws: AppUpdateTransactionError.invalidJournal) { _ = try store.load(jobID: valid.jobID) }
+            #expect(throws: AppUpdateTransactionError.invalidJournal) { _ = try store.latest() }
         }
     }
 }

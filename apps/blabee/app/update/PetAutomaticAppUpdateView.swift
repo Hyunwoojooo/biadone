@@ -70,7 +70,7 @@ enum PetAppUpdatePresentation {
         switch phase {
         case .idle: PetL10n.text("Waiting to update", korean: "업데이트 대기")
         case .preparing: PetL10n.text("Downloading and verifying the update", korean: "업데이트 다운로드 및 검증 중")
-        case .review: PetL10n.text("Close connected Codex and Claude sessions", korean: "연결된 Codex·Claude 세션을 종료해 주세요")
+        case .review: PetL10n.text("Ready to update", korean: "업데이트할 준비가 됐습니다")
         case .waitingForSessionExit: PetL10n.text("Checking remaining connections and requests", korean: "남은 연결과 요청 확인 중")
         case .waitingForSafePoint: PetL10n.text("Checking before restarting Blabee", korean: "Blabee 재시작 전 확인 중")
         case .deferred: PetL10n.text("Your action is needed before updating", korean: "업데이트 전에 확인이 필요합니다")
@@ -86,27 +86,51 @@ enum PetAppUpdatePresentation {
     }
 
     static var confirmationTitle: String {
-        PetL10n.text("Sessions Closed — Update", korean: "세션 종료 완료 · 업데이트")
+        PetL10n.text("Update", korean: "업데이트")
     }
 
-    static var sessionClosureSteps: [String] {
-        [
-            PetL10n.text("Save your work in every Codex and Claude session connected to Blabee.", korean: "Blabee에 연결된 모든 Codex·Claude 세션에서 작업을 저장하세요."),
-            PetL10n.text("Close those sessions normally in their terminal or app. Hiding or minimizing a window does not end a session.", korean: "터미널이나 앱에서 해당 세션을 정상 종료하세요. 창을 숨기거나 최소화하는 것만으로는 세션이 종료되지 않습니다."),
-            PetL10n.text("Return to this window and choose Sessions Closed — Update.", korean: "이 창으로 돌아와 ‘세션 종료 완료 · 업데이트’를 누르세요.")
-        ]
+    /// What an update that keeps sessions open means for the windows already
+    /// open. The first line needs no evidence, so it is shown before the
+    /// inspection answers and when it fails. Claude use records give a count.
+    /// The runtime inventory cannot tell Codex from Claude or count
+    /// connections, so the Codex line is conditional and carries no number.
+    static func openSessionNotes(_ summary: AppUpdateOpenSessionSummary?) -> [String] {
+        var notes = [PetL10n.text("You do not need to close open sessions.", korean: "열려 있는 세션은 닫지 않아도 됩니다.")]
+        guard let summary else { return notes }
+        let count = summary.claudeConnectionCount
+        if count > 0 {
+            notes.append(PetL10n.text("\(count) Claude window(s): the conversations continue. Blabee cards return when you reopen those windows. Claude cards showing now and choices not yet delivered will be lost.", korean: "Claude 창 \(count)개: 대화는 그대로 이어집니다. Blabee 카드는 그 창을 다시 열면 돌아옵니다. 지금 떠 있는 Claude 카드와 아직 전달되지 않은 선택은 사라집니다."))
+        }
+        if summary.mayNeedReopenForCodex {
+            notes.append(PetL10n.text("If a Codex window was opened with a Blabee more than two versions old, reopen that window too for cards to appear.", korean: "두 버전보다 오래된 Blabee로 연 Codex 창이 있다면 그 창도 다시 열어야 카드가 뜹니다."))
+        }
+        return notes
     }
 
     static var restartExplanation: String {
         PetL10n.text("After the checks pass, Blabee closes normally, installs the verified update, and opens again. Codex and Claude sessions are not automatically closed or resumed.", korean: "확인을 마치면 Blabee가 정상 종료되고, 검증한 업데이트를 설치한 뒤 다시 실행됩니다. Codex·Claude 세션은 자동으로 종료하거나 복원하지 않습니다.")
     }
 
+    /// The controller waits without a time limit on a pending choice or
+    /// approval and continues by itself. Cancelling would discard the verified
+    /// download. The last sentence covers the deferred step, where a bounded
+    /// check ended and the Update button is offered again.
     static var returnExplanation: String {
-        PetL10n.text("If a choice or approval is still pending in Blabee, cancel the update, return to that item, and resolve it or use Skip Choices where available. Then retry the update.", korean: "Blabee에 선택이나 승인 요청이 남아 있다면 업데이트를 취소하고 해당 요청으로 돌아가 처리하세요. 선택 카드에는 ‘선택 건너뛰기’를 사용할 수 있습니다. 그다음 업데이트를 다시 시작하세요.")
+        PetL10n.text("If a choice or approval is still pending in Blabee, the update waits. It continues once you resolve the request or press Skip Choices on the choice card. You do not need to cancel the update. If the Update button appears in this window again, press it once more.", korean: "Blabee에 선택이나 승인 요청이 남아 있으면 업데이트가 기다립니다. 요청을 처리하거나 선택 카드에서 ‘선택 건너뛰기’를 누르면 이어집니다. 업데이트를 취소할 필요는 없습니다. 창에 ‘업데이트’ 버튼이 다시 보이면 한 번 더 눌러 주세요.")
+    }
+
+    /// Whether a window may offer the recovery flow below (prepare, restart the
+    /// Mac, retry). The flow clears leftover Claude use records. An update that
+    /// keeps sessions open never waits on those records, and the flow cannot
+    /// repair what still stops it there (evidence that cannot be read, a Claude
+    /// launch holding the admission lock). With Claude windows open it would
+    /// only answer "restart your Mac", which is false there, so it is not offered.
+    static func offersConnectionRecovery(policy: AppUpdateConnectionPolicy) -> Bool {
+        policy != .keepSessionsOpen
     }
 
     static var connectionRecoveryTitle: String {
-        PetL10n.text("Claude is closed, but installation still waits", korean: "Claude를 종료해도 설치가 계속 대기하나요?")
+        PetL10n.text("Installation keeps stopping on Claude connection records?", korean: "Claude 연결 기록 때문에 설치가 계속 멈추나요?")
     }
 
     static var connectionRecoveryExplanation: String {
@@ -122,7 +146,7 @@ enum PetAppUpdatePresentation {
     }
 
     static var connectionRecoveryClear: String {
-        PetL10n.text("No Claude connection records need recovery. You can retry after normally closing connected sessions. Installation has not started.", korean: "복구가 필요한 Claude 연결 기록이 없습니다. 연결된 세션을 정상 종료한 뒤 다시 시도할 수 있습니다. 설치는 시작하지 않았습니다.")
+        PetL10n.text("No Claude connection records need recovery. You can retry now. Installation has not started.", korean: "복구가 필요한 Claude 연결 기록이 없습니다. 지금 다시 시도할 수 있습니다. 설치는 시작하지 않았습니다.")
     }
 
     static var connectionRecoveryRestartInstructions: String {
@@ -153,26 +177,42 @@ struct PetAppUpdateConnectionRecoveryInstructionsView: View {
     }
 }
 
+/// Shared by the installed updater and the DMG installer. The first note is
+/// the statement itself; the rest say what a kept-open window loses.
 @MainActor
-struct PetAppUpdateSessionInstructionsView: View {
+struct PetAppUpdateOpenSessionNotesView: View {
     @ObservedObject private var localization = PetLocalization.shared
+    let notes: [String]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            ForEach(Array(PetAppUpdatePresentation.sessionClosureSteps.enumerated()), id: \.offset) { step in
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(Array(notes.enumerated()), id: \.offset) { note in
                 HStack(alignment: .top, spacing: 10) {
-                    Text(String(step.offset + 1))
-                        .font(.blabee(.callout, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                        .frame(width: 24, height: 24)
-                        .background(Color.accentColor.opacity(0.10), in: Circle())
+                    Image(systemName: note.offset == 0 ? "checkmark.circle" : "info.circle")
+                        .foregroundStyle(note.offset == 0 ? Color.accentColor : Color.secondary)
+                        .frame(width: 24)
                         .accessibilityHidden(true)
-                    Text(step.element)
-                        .font(.blabee(.body))
+                    Text(note.element)
+                        .font(.blabee(note.offset == 0 ? .body : .callout))
+                        .foregroundStyle(note.offset == 0 ? .primary : .secondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityIdentifier("app-update-open-session-notes")
+    }
+}
+
+@MainActor
+struct PetAppUpdateSessionInstructionsView: View {
+    @ObservedObject private var localization = PetLocalization.shared
+    let notes: [String]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            PetAppUpdateOpenSessionNotesView(notes: notes)
             Text(PetAppUpdatePresentation.restartExplanation)
                 .font(.blabee(.callout))
                 .foregroundStyle(.secondary)
@@ -197,7 +237,7 @@ private struct PetUpdateManagedSessionsView: View {
     var body: some View {
         DisclosureGroup(PetL10n.text("Managed Codex Sessions", korean: "Codex 관리 세션"), isExpanded: $expanded) {
             VStack(alignment: .leading, spacing: 10) {
-                Text(PetL10n.text("This list contains only sessions opened through this setting, not every running Codex session. Save your work and close these sessions normally before updating.", korean: "이 목록은 여기에서 연 관리 세션만 표시하며 실행 중인 모든 Codex 세션 수가 아닙니다. 업데이트 전에 작업을 저장하고 이 세션들도 정상 종료하세요."))
+                Text(PetL10n.text("This list contains only sessions opened through this setting, not every running Codex session. Save your work and close these sessions normally before updating.", korean: "이 목록은 여기에서 연 관리 세션만 표시하며 실행 중인 모든 Codex 세션 수가 아닙니다. 업데이트 전에 작업을 저장하고 이 세션들은 정상 종료하세요."))
                 Text(PetL10n.text("To resume a conversation, find its session ID with /status in Codex, exit normally, and enter it below. Leave blank for a new conversation.", korean: "기존 대화를 이어가려면 Codex의 /status에서 세션 ID를 확인하고 정상 종료한 뒤 아래에 입력하세요. 새 대화는 비워 두세요."))
                     .foregroundStyle(.secondary)
                 TextField(PetL10n.text("Existing session ID (optional)", korean: "기존 세션 ID (선택)"), text: $resumeID)

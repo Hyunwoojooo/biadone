@@ -125,7 +125,9 @@ struct AppUpdateTransactionEngine {
             await restoreConfirmed(&journal)
             if journal.sessions.allSatisfy({ $0.step == .restored }) {
                 journal.phase = .succeeded
-                if journal.connectionPolicy == .userConfirmedSessionClosure {
+                if journal.connectionPolicy == .keepSessionsOpen {
+                    journal.detail = PetL10n.text("Blabee was updated. Open conversations were not closed. Claude windows opened before the update reconnect to Blabee when you reopen them.", korean: "Blabee를 업데이트했습니다. 열려 있던 대화는 종료하지 않았습니다. 업데이트 전에 연 Claude 창은 다시 열면 Blabee에 연결됩니다.")
+                } else if journal.connectionPolicy == .userConfirmedSessionClosure {
                     journal.detail = PetL10n.text("Blabee was updated and restarted. You can reopen your Codex and Claude sessions when ready.", korean: "Blabee 업데이트와 재실행을 완료했습니다. 이제 Codex·Claude 세션을 다시 열 수 있습니다.")
                 } else {
                     journal.detail = journal.preservesConnections
@@ -313,6 +315,14 @@ struct AppUpdateSafePointWaiter {
     var sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     var timeout: TimeInterval = 30
 
+    /// The timeout text points at "the reason below", so it is complete only
+    /// together with the blocker the wait last reported.
+    static func timeoutDetail(lastWaitingReason: String?) -> String {
+        let timeout = AppUpdateTransactionEngine.message(AppUpdateTransactionError.safePointTimedOut)
+        guard let lastWaitingReason, !lastWaitingReason.isEmpty else { return timeout }
+        return timeout + "\n" + lastWaitingReason
+    }
+
     func wait(candidateApplicationURL: URL, waitForUser: Bool = false, isCurrent: () -> Bool = { true },
               onWaiting: (String) -> Void) async throws {
         var deadline = uptime() + timeout
@@ -400,6 +410,10 @@ final class AppUpdateTransactionController: ObservableObject {
     @Published private(set) var detail = ""
     @Published private(set) var preparedReview: AppUpdatePreparedReview?
     @Published private(set) var lastResult: AppUpdateJournal?
+    /// What the review step can say about sessions that stay open. Display
+    /// only: nil until the single inspection answers, nil when it fails, and
+    /// never a condition for starting or continuing the update.
+    @Published private(set) var openSessionSummary: AppUpdateOpenSessionSummary?
     var productMetrics: PetProductUpdateMetrics?
     // A compile-time deny gate also covers settings' automatic journal reads.
     // Hiding the update button alone would still create product side effects.
@@ -431,6 +445,9 @@ final class AppUpdateTransactionController: ObservableObject {
     private var productUpdateOperation: UUID?
     private let safePointWaiter: AppUpdateSafePointWaiter
     private let closedSessionsWaiter: AppUpdateSafePointWaiter
+    private let openSessionsWaiter: AppUpdateSafePointWaiter
+    private let inspectOpenSessions: @Sendable (URL) async -> AppUpdateOpenSessionSummary?
+    private var openSessionInspection: UUID?
     private let prepareHelper: ((AppUpdatePreparedDownload, AppUpdateConnectionPolicy) async throws -> Void)?
     private let terminateApplication: () -> Void
     private var interactiveTask: Task<Void, Never>?
@@ -446,6 +463,17 @@ final class AppUpdateTransactionController: ObservableObject {
              try await AppUpdateTransitionPreflight.requireReady(candidateApplicationURL: $0,
                  policy: .userConfirmedSessionClosure)
          }),
+         openSessionsWaiter: AppUpdateSafePointWaiter = .init(requireReady: {
+             try await AppUpdateTransitionPreflight.requireReady(candidateApplicationURL: $0,
+                 policy: .keepSessionsOpen)
+         }),
+         inspectOpenSessions: @escaping @Sendable (URL) async -> AppUpdateOpenSessionSummary? = { candidate in
+             // Synchronous and lock-taking: keep it off the main actor. Any
+             // failure, including lock contention, only means "no summary".
+             await Task.detached(priority: .utility) {
+                 try? AppUpdateTransitionPreflight.openSessionSummary(candidateApplicationURL: candidate)
+             }.value
+         },
          prepareDownload: (@Sendable (PetAppUpdateRelease) async throws -> AppUpdatePreparedDownload)? = nil,
          cleanupDownload: (@Sendable (AppUpdatePreparedDownload) async throws -> Void)? = nil,
          installedVersion: (() throws -> (version: PetAppUpdateVersion, identity: String))? = nil,
@@ -457,6 +485,8 @@ final class AppUpdateTransactionController: ObservableObject {
         self.downloader = downloader; self.store = store
         self.safePointWaiter = safePointWaiter
         self.closedSessionsWaiter = closedSessionsWaiter
+        self.openSessionsWaiter = openSessionsWaiter
+        self.inspectOpenSessions = inspectOpenSessions
         self.prepareHelper = prepareHelper
         self.terminateApplication = terminateApplication
         self.prepareDownload = prepareDownload ?? { try await downloader.prepare($0) }
@@ -481,6 +511,16 @@ final class AppUpdateTransactionController: ObservableObject {
     /// This must be called only by the explicit saved-work/session-closure
     /// confirmation. It is not an assertion that native host exit was observed.
     func confirmClosedSessionsAndInstall() {
+        startInteractiveInstallation(policy: .userConfirmedSessionClosure)
+    }
+
+    /// This must be called only by the explicit Update confirmation. Connected
+    /// sessions are left open; none is closed, restored or sent anything again.
+    func installKeepingSessionsOpen() {
+        startInteractiveInstallation(policy: .keepSessionsOpen)
+    }
+
+    private func startInteractiveInstallation(policy: AppUpdateConnectionPolicy) {
         guard canBeginInstallation, interactiveTask == nil else { return }
         let operation = UUID()
         let request = generation
@@ -490,7 +530,7 @@ final class AppUpdateTransactionController: ObservableObject {
                   self.generation == request, !Task.isCancelled else { return }
             defer { self.finishInteractiveTask(operation) }
             do {
-                let ready = try await self.beginInstallation(policy: .userConfirmedSessionClosure)
+                let ready = try await self.beginInstallation(policy: policy)
                 guard ready, self.interactiveOperation == operation,
                       self.generation == request, !Task.isCancelled else { return }
                 self.terminateApplication()
@@ -561,6 +601,7 @@ final class AppUpdateTransactionController: ObservableObject {
         let request = generation
         phase = .preparing; detail = PetL10n.text("Downloading the update and verifying its signature and notarization.", korean: "업데이트를 다운로드하고 서명과 공증을 확인하는 중입니다.")
         preparedReview = nil
+        clearOpenSessionSummary()
         let old = prepared
         prepared = nil
         if let old { try? await cleanupDownload(old) }
@@ -577,7 +618,8 @@ final class AppUpdateTransactionController: ObservableObject {
             frozenIdentity = current.identity
             preparedReview = .init(release: release, currentVersion: current.version, sessions: [], blockers: [])
             phase = .review
-            detail = PetL10n.text("The download is verified. Save your work, close connected Codex and Claude sessions normally, then confirm in the update window.", korean: "다운로드 검증을 마쳤습니다. 작업을 저장하고 연결된 Codex·Claude 세션을 정상 종료한 뒤 업데이트 창에서 확인해 주세요.")
+            detail = PetL10n.text("The download is verified.", korean: "다운로드 검증을 마쳤습니다.")
+            inspectOpenSessionsOnce(for: download)
         } catch {
             if request == generation {
                 phase = .failed; detail = AppUpdateTransactionEngine.message(error)
@@ -588,6 +630,27 @@ final class AppUpdateTransactionController: ObservableObject {
         }
     }
 
+    /// The review step asks once, off the main actor, and shows whatever
+    /// arrives. It never waits for the answer: the review and its Update
+    /// button are already live, and an answer for a cancelled or replaced
+    /// download is dropped.
+    private func inspectOpenSessionsOnce(for download: AppUpdatePreparedDownload) {
+        let inspection = UUID()
+        openSessionInspection = inspection
+        let inspect = inspectOpenSessions
+        let candidate = download.applicationURL
+        Task { [weak self] in
+            let summary = await inspect(candidate)
+            guard let self, self.openSessionInspection == inspection else { return }
+            self.openSessionSummary = summary
+        }
+    }
+
+    private func clearOpenSessionSummary() {
+        openSessionInspection = nil
+        openSessionSummary = nil
+    }
+
     /// True means a verified copied helper acknowledged durable readiness. The caller may now terminate NSApp normally.
     func beginInstallation(policy: AppUpdateConnectionPolicy = .preserve) async throws -> Bool {
         guard canBeginInstallation, let review = preparedReview,
@@ -595,16 +658,27 @@ final class AppUpdateTransactionController: ObservableObject {
         if phase == .deferred { productUpdateOperation = productMetrics?.start(target: review.release.version) }
         let request = generation
         phase = policy == .userConfirmedSessionClosure ? .waitingForSessionExit : .waitingForSafePoint
-        detail = policy == .userConfirmedSessionClosure
-            ? PetL10n.text("Checking for remaining Blabee connections and unfinished requests. Blabee will restart automatically when the checks pass.", korean: "남아 있는 Blabee 연결과 미처리 요청을 확인합니다. 검사를 통과하면 Blabee가 자동으로 재시작합니다.")
-            : PetL10n.text("Checking active requests and connection compatibility. Your conversations will remain open.", korean: "진행 중인 요청과 연결 호환성을 확인합니다. 대화는 계속 실행됩니다.")
+        let waiter: AppUpdateSafePointWaiter
+        switch policy {
+        case .userConfirmedSessionClosure:
+            waiter = closedSessionsWaiter
+            detail = PetL10n.text("Checking for remaining Blabee connections and unfinished requests. Blabee will restart automatically when the checks pass.", korean: "남아 있는 Blabee 연결과 미처리 요청을 확인합니다. 검사를 통과하면 Blabee가 자동으로 재시작합니다.")
+        case .keepSessionsOpen:
+            waiter = openSessionsWaiter
+            detail = PetL10n.text("Checking unfinished requests. Open conversations stay open, and Blabee restarts automatically when the checks pass.", korean: "미처리 요청을 확인합니다. 열려 있는 대화는 그대로 두고, 검사를 통과하면 Blabee가 자동으로 재시작합니다.")
+        case .preserve:
+            waiter = safePointWaiter
+            detail = PetL10n.text("Checking active requests and connection compatibility. Your conversations will remain open.", korean: "진행 중인 요청과 연결 호환성을 확인합니다. 대화는 계속 실행됩니다.")
+        }
         var pendingJournal: AppUpdateJournal?
         var helperStarted = false
         var confirmedPreExitFailure = false
         do {
-            let waiter = policy == .userConfirmedSessionClosure ? closedSessionsWaiter : safePointWaiter
+            // Both interactive policies wait in a visible, cancellable window
+            // for as long as the blocker is an identified user action: closing
+            // sessions, or finishing a pending approval, delivery or card.
             try await waiter.wait(candidateApplicationURL: prepared.applicationURL,
-                waitForUser: policy == .userConfirmedSessionClosure,
+                waitForUser: policy != .preserve,
                 isCurrent: { request == self.generation }) { reason in
                 guard request == self.generation else { return }
                 self.detail = reason
@@ -639,13 +713,11 @@ final class AppUpdateTransactionController: ObservableObject {
                   candidateIdentity == prepared.runtimeIdentity else {
                 throw AppUpdateTransactionError.changedSinceReview
             }
-            let now = Date()
-            let journal = AppUpdateJournal(schema: policy == .userConfirmedSessionClosure ? 3 : 2, jobID: jobID,
+            let journal = AppUpdateJournal(policy: policy, jobID: jobID,
                 nonce: UUID().uuidString.lowercased(), parentPID: getpid(),
-                parentStartTime: try UpdateManagedCodexProcessIdentity.startTime(pid: getpid()), createdAt: now,
+                parentStartTime: try UpdateManagedCodexProcessIdentity.startTime(pid: getpid()),
                 previousIdentity: frozenIdentity, candidateIdentity: candidateIdentity,
-                download: try .init(prepared), helperApplicationURL: helper,
-                sessions: [], updatedAt: now)
+                download: try .init(prepared), helperApplicationURL: helper, now: Date())
             try store.save(journal)
             pendingJournal = journal
             productMetrics?.attachJournal(journal.jobID, operationID: productUpdateOperation)
@@ -719,6 +791,7 @@ final class AppUpdateTransactionController: ObservableObject {
         generation += 1
         let cancelled = prepared
         prepared = nil; preparedReview = nil; frozenIdentity = nil
+        clearOpenSessionSummary()
         phase = .idle; detail = PetL10n.text("Update cancelled.", korean: "업데이트를 취소했습니다.")
         return cancelled
     }
@@ -868,12 +941,21 @@ enum AppUpdateHelper {
                 throw error
             }
         }
+        var waitingReason: String?
         do {
-            try await gatedWaiter.wait(candidateApplicationURL: candidateApplicationURL, onWaiting: { _ in })
+            try await gatedWaiter.wait(candidateApplicationURL: candidateApplicationURL,
+                                       onWaiting: { waitingReason = $0 })
             guard let acquired else { throw AppUpdateAdmissionError.unavailable }
             return acquired
         } catch {
             acquired?.release()
+            // The helper has no window of its own. When its bounded wait runs
+            // out, the last blocker goes into the error, and so into the
+            // failed record, which is all the app can show afterwards.
+            if error as? AppUpdateTransactionError == .safePointTimedOut {
+                throw AppUpdateTransactionError.transitionBlocked(
+                    AppUpdateSafePointWaiter.timeoutDetail(lastWaitingReason: waitingReason))
+            }
             throw error
         }
     }
@@ -954,9 +1036,12 @@ enum AppUpdateHelper {
                 pause: { try await sessions.pause($0, transactionID: $1) },
                 resume: { try await sessions.resume($0, transactionID: $1) },
                 install: { record in
+                    // Only a record that says sessions stay open lets the
+                    // installer accept open connections and Claude use records.
                     let service = AppInstallationService.live(expectedSourceIdentity: record.candidateIdentity,
                         activityGuard: AppInstallationProcessGuard().requireInactive,
-                        updateAdmission: admission)
+                        updateAdmission: admission,
+                        connectionPolicy: record.installationConnectionPolicy)
                     return try await Task.detached {
                         let plan = try service.inspect(source: prepared.applicationURL)
                         guard plan.existing?.runtimeIdentity == record.previousIdentity,

@@ -59,6 +59,13 @@ final class AppInstallationViewModel: ObservableObject {
     @Published var showsLegacyQuitConfirmation = false
     @Published private(set) var requiresFinderRecovery = false
     @Published private(set) var connectionRecoveryMessage: String?
+    /// Display only, like the installed updater's value: nil until the single
+    /// inspection answers and when it fails. Nothing waits for it.
+    @Published private(set) var openSessionSummary: AppUpdateOpenSessionSummary?
+
+    /// A DMG replacement leaves connected Codex and Claude sessions open. The
+    /// running Pet app must still quit: the executable lease requires that.
+    static let connectionPolicy: AppUpdateConnectionPolicy = .keepSessionsOpen
 
     let sourceURL: URL
     private let inspect: @Sendable () throws -> AppInstallationPlan
@@ -68,6 +75,8 @@ final class AppInstallationViewModel: ObservableObject {
     private let didLaunch: @MainActor () -> Void
     private let safePointWaiter: AppUpdateSafePointWaiter
     private let prepareConnectionRecovery: () async throws -> ClaudeRuntimePayloadUse.RecoveryPreparation
+    private let inspectOpenSessions: @Sendable (URL) async -> AppUpdateOpenSessionSummary?
+    private var openSessionInspection: UUID?
     private var replacementRequested = false
     private var legacyReplacementRequested = false
     private var inspectedExistingInstallation = false
@@ -86,7 +95,8 @@ final class AppInstallationViewModel: ObservableObject {
         safePointWaiter: AppUpdateSafePointWaiter = .init(requireReady: { _ in }),
         prepareConnectionRecovery: @escaping () async throws -> ClaudeRuntimePayloadUse.RecoveryPreparation = {
             try await AppClaudeConnectionRecoveryPreparation.prepare()
-        }
+        },
+        inspectOpenSessions: @escaping @Sendable (URL) async -> AppUpdateOpenSessionSummary? = { _ in nil }
     ) {
         self.sourceURL = sourceURL
         self.inspect = inspect
@@ -96,18 +106,32 @@ final class AppInstallationViewModel: ObservableObject {
         self.didLaunch = didLaunch
         self.safePointWaiter = safePointWaiter
         self.prepareConnectionRecovery = prepareConnectionRecovery
+        self.inspectOpenSessions = inspectOpenSessions
+    }
+
+    /// The bounded wait before a replacement, under the DMG's connection
+    /// policy. The readiness check is a parameter only so that a fixture can
+    /// observe the policy without running the live preflight.
+    static func liveSafePointWaiter(
+        requireReady: @escaping @MainActor (URL, AppUpdateConnectionPolicy) async throws -> Void = {
+            try await AppUpdateTransitionPreflight.requireReady(candidateApplicationURL: $0, policy: $1)
+        }
+    ) -> AppUpdateSafePointWaiter {
+        .init(requireReady: { try await requireReady($0, connectionPolicy) })
     }
 
     static func live(sourceURL: URL, didLaunch: @escaping @MainActor () -> Void) -> AppInstallationViewModel {
         let opener = AppInstallationApplicationOpener()
         let guardProcess = AppInstallationProcessGuard()
+        let policy = connectionPolicy
         let service: @Sendable () throws -> AppInstallationService = {
             guard let identity = try? OperationalRuntimeIdentity.requireCurrent() else {
                 throw AppInstallationError(.invalidSource)
             }
             return AppInstallationService.live(
                 expectedSourceIdentity: identity,
-                activityGuard: { try guardProcess.requireInactive($0) }
+                activityGuard: { try guardProcess.requireInactive($0) },
+                connectionPolicy: policy
             )
         }
         return AppInstallationViewModel(
@@ -117,7 +141,14 @@ final class AppInstallationViewModel: ObservableObject {
             openInstalled: { try await opener.openInstalled(applicationURL: $0, expectedIdentity: $1) },
             showInFinder: { try opener.showInFinder($0) },
             didLaunch: didLaunch,
-            safePointWaiter: .init()
+            safePointWaiter: liveSafePointWaiter(),
+            inspectOpenSessions: { candidate in
+                // Synchronous and lock-taking: keep it off the main actor. Any
+                // failure, including lock contention, only means "no summary".
+                await Task.detached(priority: .utility) {
+                    try? AppUpdateTransitionPreflight.openSessionSummary(candidateApplicationURL: candidate)
+                }.value
+            }
         )
     }
 
@@ -147,6 +178,25 @@ final class AppInstallationViewModel: ObservableObject {
             && recoveryTask == nil
     }
 
+    /// Whether the window shows the connection recovery disclosure and button.
+    /// Never under the DMG's keep-sessions-open policy. The two conditions
+    /// above stay as the retained recovery flow's own state.
+    var offersConnectionRecovery: Bool {
+        PetAppUpdatePresentation.offersConnectionRecovery(policy: Self.connectionPolicy) && showsConnectionRecovery
+    }
+
+    /// The same notes as the installed updater, shown only while this window
+    /// offers or performs a replacement of an installed app. A first install
+    /// and opening the installed build replace nothing, so they say nothing.
+    var openSessionNotes: [String] {
+        guard receipt == nil, let plan, Self.replacesInstalledApp(plan) else { return [] }
+        return PetAppUpdatePresentation.openSessionNotes(openSessionSummary)
+    }
+
+    private static func replacesInstalledApp(_ plan: AppInstallationPlan) -> Bool {
+        plan.existing != nil && AppInstallationPrimaryAction.forComparison(plan.comparison) == .confirmReplacement
+    }
+
     var title: String {
         if requiresFinderRecovery { return PetL10n.text("Check the installed app's launch", korean: "설치된 앱 실행을 확인해 주세요") }
         if receipt != nil || plan?.existing != nil { return PetL10n.text("Blabee is already installed", korean: "설치된 Blabee가 있습니다") }
@@ -164,7 +214,7 @@ final class AppInstallationViewModel: ObservableObject {
     }
 
     var finderRecoveryInstructions: String {
-        PetL10n.text("1. Save your work and exit Blabee and connected Codex sessions normally. Close this installation window too.\n", korean: "1. 작업을 저장하고 Blabee와 연결된 Codex 세션을 정상 종료합니다. 이 설치 창도 닫습니다.\n")
+        PetL10n.text("1. Save your work and quit Blabee. If you opened managed Codex sessions from the Pet, close those too. Close this installation window too.\n", korean: "1. 작업을 저장하고 Blabee를 종료합니다. Pet에서 연 Codex 관리 세션이 있으면 그것도 종료합니다. 이 설치 창도 닫습니다.\n")
             + PetL10n.text("2. In Finder, move Blabee.app from Applications to a temporary folder, then move it back and launch it. Simply reopening it is not the same step.\n", korean: "2. Finder에서 응용 프로그램의 Blabee.app을 임시 폴더로 옮긴 뒤, 다시 응용 프로그램으로 옮겨 실행합니다. 단순히 다시 여는 것과 다른 단계입니다.\n")
             + PetL10n.text("3. If it still does not launch, download the latest notarized DMG and drag the app into Applications using Finder. If macOS security warnings repeat, record them and contact support.", korean: "3. 계속 실행되지 않으면 공증된 최신 DMG를 다시 받아 Finder에서 앱을 응용 프로그램으로 드래그해 설치하세요. macOS 보안 경고가 반복되면 내용을 기록해 문의해 주세요.")
     }
@@ -189,9 +239,13 @@ final class AppInstallationViewModel: ObservableObject {
 
     var legacyReplacementExplanation: String {
         PetL10n.text("macOS could not identify some process executables, so it is not confirmed that all previous Blabee processes have closed. ", korean: "macOS가 일부 프로세스의 실행 파일을 확인하지 못해, 기존 Blabee가 모두 종료됐는지는 확인되지 않았습니다. ")
-            + PetL10n.text("Save your work and close Blabee and connected Codex sessions before continuing. ", korean: "작업을 저장하고 Blabee와 연결된 Codex 세션을 종료한 뒤 진행하세요. ")
-            + PetL10n.text("Any unfinished work may lose its connection or encounter errors.\n\n", korean: "종료하지 않은 작업이 있으면 연결이 중단되거나 오류가 날 수 있습니다.\n\n")
+            + PetL10n.text("Quit the Blabee app before continuing, and close any managed Codex sessions you opened from the Pet. ", korean: "Blabee 앱을 종료한 뒤 진행하세요. Pet에서 연 Codex 관리 세션이 있으면 그것도 종료하세요. ")
+            + PetL10n.text("If a Blabee process is still running, its connection may stop or report errors.\n\n", korean: "아직 실행 중인 Blabee 프로세스가 있으면 연결이 중단되거나 오류가 날 수 있습니다.\n\n")
             + replacementExplanation
+    }
+
+    var legacyQuitConfirmationTitle: String {
+        PetL10n.text("Have you quit the Blabee app?", korean: "Blabee 앱을 종료했나요?")
     }
 
     func refresh() async {
@@ -206,6 +260,8 @@ final class AppInstallationViewModel: ObservableObject {
         connectionRecoveryMessage = nil
         recoveryURL = nil
         plan = nil
+        openSessionInspection = nil
+        openSessionSummary = nil
         showsReplacementConfirmation = false
         replacementRequested = false
         canConfirmLegacyQuit = false
@@ -217,9 +273,26 @@ final class AppInstallationViewModel: ObservableObject {
             plan = inspected
             inspectedExistingInstallation = inspected.existing != nil
             phase = .ready
+            inspectOpenSessionsOnce(for: inspected)
         } catch {
             guard request == operationGeneration else { return }
             record(error)
+        }
+    }
+
+    /// Asked once for each inspection that offers a replacement, and never
+    /// polled. Nothing waits for the answer: the primary action is already
+    /// live, and an answer for an older inspection is dropped.
+    private func inspectOpenSessionsOnce(for plan: AppInstallationPlan) {
+        guard Self.replacesInstalledApp(plan) else { return }
+        let inspection = UUID()
+        openSessionInspection = inspection
+        let inspect = inspectOpenSessions
+        let candidate = sourceURL
+        Task { [weak self] in
+            let summary = await inspect(candidate)
+            guard let self, self.openSessionInspection == inspection else { return }
+            self.openSessionSummary = summary
         }
     }
 
@@ -367,12 +440,14 @@ final class AppInstallationViewModel: ObservableObject {
         canConfirmLegacyQuit = false
         cancelLegacyReplacement()
         let install = self.install
+        var waitingReason: String?
         do {
             if plan.existing != nil {
                 phase = .waitingForSafePoint
                 try await safePointWaiter.wait(candidateApplicationURL: sourceURL,
                     isCurrent: { request == self.operationGeneration }) { reason in
                     guard request == self.operationGeneration else { return }
+                    waitingReason = reason
                     self.message = reason
                 }
                 guard request == operationGeneration else { return }
@@ -399,7 +474,7 @@ final class AppInstallationViewModel: ObservableObject {
             }
             // A new click must inspect and reconfirm after any failed transaction.
             self.plan = nil
-            record(error)
+            record(error, waitingReason: waitingReason)
             canConfirmLegacyQuit = receipt == nil && plan.existing != nil
                 && AppInstallationPrimaryAction.forComparison(plan.comparison) == .confirmReplacement
                 && (error as? AppInstallationError)?.code == .activityInspectionIncomplete
@@ -428,7 +503,8 @@ final class AppInstallationViewModel: ObservableObject {
         }
     }
 
-    private func record(_ error: Error) {
+    /// `waitingReason` is the blocker the bounded wait last showed, if any.
+    private func record(_ error: Error, waitingReason: String? = nil) {
         if (error as? AppInstallationError)?.code == .claudeRuntimeBlocked {
             connectionRecoverySuggested = true
         }
@@ -438,6 +514,10 @@ final class AppInstallationViewModel: ObservableObject {
             recoveryURL = error.recoveryURL ?? recoveryURL
         } else if let error = error as? AppInstallationPlatformError {
             message = error.userMessage
+        } else if error as? AppUpdateTransactionError == .safePointTimedOut {
+            // The timeout text refers to "the reason below": keep the blocker
+            // under it instead of replacing it.
+            message = AppUpdateSafePointWaiter.timeoutDetail(lastWaitingReason: waitingReason)
         } else if error is AppUpdateAdmissionError || error is AppUpdateTransactionError
                     || error is AppUpdateTransitionError {
             message = AppUpdateTransactionEngine.message(error)
@@ -476,6 +556,9 @@ struct AppInstallationView: View {
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
                 }
+                if !model.openSessionNotes.isEmpty {
+                    PetAppUpdateOpenSessionNotesView(notes: model.openSessionNotes)
+                }
                 if model.phase.isBusy {
                     HStack { ProgressView().controlSize(.small); Text(model.progressText) }
                         .accessibilityElement(children: .combine)
@@ -489,7 +572,7 @@ struct AppInstallationView: View {
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("installation-connection-recovery-status")
                 }
-                if model.showsConnectionRecovery {
+                if model.offersConnectionRecovery {
                     DisclosureGroup(PetAppUpdatePresentation.connectionRecoveryTitle) {
                         PetAppUpdateConnectionRecoveryInstructionsView(
                             canPrepare: model.canPrepareConnectionRecovery,
@@ -545,7 +628,7 @@ struct AppInstallationView: View {
             Button(PetL10n.text("Back Up and Replace", korean: "백업하고 교체")) { Task { await model.confirmReplacement() } }
             Button(PetL10n.text("Cancel", korean: "취소"), role: .cancel) { model.cancelReplacement() }
         } message: { Text(model.replacementExplanation) }
-        .confirmationDialog(PetL10n.text("Have you closed Blabee and connected Codex sessions?", korean: "Blabee와 연결된 Codex 세션을 종료했나요?"), isPresented: $model.showsLegacyQuitConfirmation) {
+        .confirmationDialog(model.legacyQuitConfirmationTitle, isPresented: $model.showsLegacyQuitConfirmation) {
             Button(PetL10n.text("Closed — Back Up and Replace", korean: "종료했으며, 백업하고 교체")) { Task { await model.confirmLegacyReplacement() } }
             Button(PetL10n.text("Cancel", korean: "취소"), role: .cancel) { model.cancelLegacyReplacement() }
         } message: { Text(model.legacyReplacementExplanation) }

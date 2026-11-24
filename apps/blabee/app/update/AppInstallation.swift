@@ -79,15 +79,15 @@ struct AppInstallationError: Error, LocalizedError, Sendable {
         case .replacementApprovalRequired:
             PetL10n.text("Confirm replacement before backing up and replacing the existing Blabee app.", korean: "기존 Blabee 앱을 백업하고 교체하려면 먼저 교체를 확인해 주세요.")
         case .destinationActive:
-            PetL10n.text("Blabee or a helper connected to Codex is running. Save your work, close Blabee and connected Codex sessions, then try installing again.", korean: "Blabee 또는 Codex에 연결된 Blabee 보조 프로세스가 실행 중입니다. 작업을 저장하고 Blabee와 연결된 Codex 세션을 종료한 뒤 다시 설치해 주세요.")
+            PetL10n.text("The Blabee app or a process that uses the installed Blabee files is running. Quit Blabee and install again. If you opened managed Codex sessions from the Pet, close those too. You do not need to close Codex or Claude sessions opened in a terminal.", korean: "Blabee 앱이나 설치된 Blabee 파일을 쓰는 프로세스가 실행 중입니다. Blabee를 종료하고 다시 설치해 주세요. Pet에서 연 Codex 관리 세션이 있으면 그것도 종료해 주세요. 터미널에서 연 Codex·Claude 세션은 닫지 않아도 됩니다.")
         case .activityInspectionIncomplete:
-            PetL10n.text("macOS could not identify some process executables. This does not necessarily mean Blabee is running. If you have closed Blabee and connected Codex sessions, you can choose Confirm Closed and Replace.", korean: "macOS가 일부 프로세스의 실행 파일을 확인하지 못했습니다. Blabee가 실행 중이라는 뜻은 아닙니다. Blabee와 연결된 Codex 세션을 종료했다면 ‘종료 확인 후 교체’를 선택할 수 있습니다.")
+            PetL10n.text("macOS could not identify some process executables. This does not necessarily mean Blabee is running. If you have quit the Blabee app, you can choose Confirm Closed and Replace.", korean: "macOS가 일부 프로세스의 실행 파일을 확인하지 못했습니다. Blabee가 실행 중이라는 뜻은 아닙니다. Blabee 앱을 종료했다면 ‘종료 확인 후 교체’를 선택할 수 있습니다.")
         case .activityInspectionUnavailable:
             PetL10n.text("Unable to check running processes in macOS. Choose Check Again or inspect Applications in Finder.", korean: "macOS에서 실행 중인 프로세스 상태를 확인하지 못했습니다. ‘다시 확인’으로 재시도하거나 Finder에서 응용 프로그램 폴더를 확인해 주세요.")
         case .runtimeUseLeaseUnavailable:
             PetL10n.text("Installation stopped safely because the Blabee runtime lock could not be verified. Reopen the app and try again.", korean: "Blabee 실행 잠금을 확인할 수 없어 안전하게 설치를 중단했습니다. 앱을 다시 열어 재시도해 주세요.")
         case .claudeRuntimeBlocked:
-            PetL10n.text("Claude Code is using Blabee, or its release could not be confirmed. Close connected Claude sessions normally. If they are already closed, use Prepare Connection Recovery, then restart your Mac and retry.", korean: "Claude Code에서 Blabee를 사용 중이거나 사용 종료를 확인하지 못했습니다. 연결된 Claude 세션을 정상 종료해 주세요. 이미 종료했다면 ‘연결 복구 준비’를 누른 뒤 Mac을 재시작하고 다시 시도해 주세요.")
+            PetL10n.text("Claude connection records could not be read, or a Claude connection is starting. Try again shortly. If this continues, restart your Mac and retry.", korean: "Claude 연결 기록을 확인하지 못했거나 Claude 연결이 시작되는 중입니다. 잠시 뒤 다시 시도해 주세요. 계속되면 Mac을 재시작한 뒤 다시 시도해 주세요.")
         case .insufficientPermissions:
             PetL10n.text("You do not have permission to install in Applications. Copy the app using Finder and follow macOS permission prompts.", korean: "응용 프로그램 폴더에 설치할 권한이 없습니다. Finder에서 앱을 복사하고 macOS의 권한 안내를 따라 주세요.")
         case .installationBusy:
@@ -120,6 +120,8 @@ struct AppInstallationLimits: Sendable {
 /// The persistent Claude use record outlives the service registry and owner.
 /// Never substitute PID disappearance, registry emptiness or a user's legacy
 /// process-inspection acknowledgement for this independent admission guard.
+/// Only the keep-sessions-open policy accepts readable records, and even then
+/// the exclusive admission is held through publication and rollback.
 enum AppClaudeRuntimeUpdateGuard {
     static func requireClear(_ status: ClaudeRuntimePayloadUse.Status) throws {
         guard status == .clear else { throw AppInstallationError(.claudeRuntimeBlocked) }
@@ -130,9 +132,14 @@ enum AppClaudeRuntimeUpdateGuard {
         catch { throw AppInstallationError(.claudeRuntimeBlocked) }
     }
 
-    static func acquire(storeRootURL: URL = ClaudeRuntimePayload.defaultStoreRootURL) throws -> any Sendable {
-        do { return try ClaudeRuntimePayloadUse.acquireInstallationGuard(storeRootURL: storeRootURL) }
-        catch { throw AppInstallationError(.claudeRuntimeBlocked) }
+    /// Only `keepSessionsOpen` accepts outstanding use records. Every policy
+    /// holds the exclusive admission and fails on evidence it cannot read.
+    static func acquire(storeRootURL: URL = ClaudeRuntimePayload.defaultStoreRootURL,
+                        connectionPolicy: AppUpdateConnectionPolicy = .preserve) throws -> any Sendable {
+        do {
+            return try ClaudeRuntimePayloadUse.acquireInstallationGuard(
+                storeRootURL: storeRootURL, allowingOutstandingUses: connectionPolicy == .keepSessionsOpen)
+        } catch { throw AppInstallationError(.claudeRuntimeBlocked) }
     }
 }
 
@@ -160,7 +167,8 @@ struct AppInstallationService: Sendable {
     static func live(
         expectedSourceIdentity: String,
         activityGuard: @escaping ActivityGuard,
-        updateAdmission: AppUpdateAdmissionLease? = nil
+        updateAdmission: AppUpdateAdmissionLease? = nil,
+        connectionPolicy: AppUpdateConnectionPolicy = .preserve
     ) -> Self {
         Self(
             destinationURL: productionDestinationURL,
@@ -172,11 +180,12 @@ struct AppInstallationService: Sendable {
                 return inspection.snapshot.runtimeIdentity
             },
             activityGuard: activityGuard,
-            claudeInstallationGuard: { try AppClaudeRuntimeUpdateGuard.acquire() },
+            claudeInstallationGuard: { try AppClaudeRuntimeUpdateGuard.acquire(connectionPolicy: connectionPolicy) },
             updateTransitionGuard: { candidate in
                 let lease = try updateAdmission ?? AppUpdateAdmissionGate.acquireForUpdate()
                 try lease.verifyForUpdate()
-                try AppUpdateTransitionPreflight.requireReadySynchronously(candidateApplicationURL: candidate)
+                try AppUpdateTransitionPreflight.requireReadySynchronously(candidateApplicationURL: candidate,
+                                                                           policy: connectionPolicy)
                 return lease
             }
         )

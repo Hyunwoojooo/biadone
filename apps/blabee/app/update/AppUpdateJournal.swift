@@ -64,18 +64,32 @@ struct AppUpdateJournal: Codable, Equatable, Sendable {
     var backupURL: URL?
     var detail: String = PetL10n.text("Preparing to run the update.", korean: "업데이트 실행 준비 중입니다.")
     var updatedAt: Date
+    /// Present, and then always true, only on a schema 3 record of an update
+    /// that keeps sessions open. It is an optional key rather than a schema 4
+    /// because a build that does not list a schema cannot read or close the
+    /// record, while a build that does not know this key reads the same file
+    /// as an ordinary schema 3 record.
+    var sessionsStayOpen: Bool? = nil
 
     /// Schema 1 records explicitly describe the old managed-session shutdown
     /// flow. Schemas 2 and 3 never grant authority to pause or restore a
-    /// conversation. Schema 3 records the user's separate normal-shutdown
-    /// confirmation and requires connections to be closed, even if compatible.
+    /// conversation. Schema 3 without `sessionsStayOpen` records the user's
+    /// separate normal-shutdown confirmation and requires connections to be
+    /// closed, even if compatible. Schema 3 with it leaves open sessions alone.
     var preservesConnections: Bool { schema == 2 || schema == 3 }
     var connectionPolicy: AppUpdateConnectionPolicy {
-        schema == 3 ? .userConfirmedSessionClosure : .preserve
+        guard schema == 3 else { return .preserve }
+        return sessionsStayOpen == true ? .keepSessionsOpen : .userConfirmedSessionClosure
+    }
+    /// The policy of the installer's own guards. Records of the two older
+    /// policies keep the install-time default they have always run with.
+    var installationConnectionPolicy: AppUpdateConnectionPolicy {
+        connectionPolicy == .keepSessionsOpen ? .keepSessionsOpen : .preserve
     }
 
     func requireValid(jobID expectedID: String? = nil, nonce expectedNonce: String? = nil) throws {
         guard [1, 2, 3].contains(schema), !preservesConnections || sessions.isEmpty,
+              sessionsStayOpen == nil || (sessionsStayOpen == true && schema == 3),
               UUID(uuidString: jobID)?.uuidString.lowercased() == jobID,
               UUID(uuidString: nonce)?.uuidString.lowercased() == nonce,
               expectedID == nil || expectedID == jobID, expectedNonce == nil || expectedNonce == nonce,
@@ -102,6 +116,19 @@ struct AppUpdateJournal: Codable, Equatable, Sendable {
                     || backupURL.lastPathComponent.hasPrefix(".Blabee.backup-")
             else { throw AppUpdateTransactionError.invalidJournal }
         }
+    }
+}
+
+extension AppUpdateJournal {
+    /// The record a new update starts from. The policy alone decides the
+    /// schema and `sessionsStayOpen`; no policy records a session to pause.
+    init(policy: AppUpdateConnectionPolicy, jobID: String, nonce: String, parentPID: Int32,
+         parentStartTime: UInt64, previousIdentity: String, candidateIdentity: String,
+         download: Download, helperApplicationURL: URL, now: Date) {
+        self.init(schema: policy == .preserve ? 2 : 3, jobID: jobID, nonce: nonce, parentPID: parentPID,
+            parentStartTime: parentStartTime, createdAt: now, previousIdentity: previousIdentity,
+            candidateIdentity: candidateIdentity, download: download, helperApplicationURL: helperApplicationURL,
+            sessions: [], updatedAt: now, sessionsStayOpen: policy == .keepSessionsOpen ? true : nil)
     }
 }
 
