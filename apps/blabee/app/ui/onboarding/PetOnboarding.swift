@@ -45,6 +45,13 @@ protocol PetOnboardingAdapting: AnyObject {
     /// nil means no saved configuration. An empty array is an explicit saved scope.
     func configuredProjectPathsIfPresent() throws -> [String]?
     func initializeDefaultProjectScopeIfMissing() throws
+    /// The OS account's home folder in the form a saved path takes. Never `$HOME`.
+    func accountHomeDirectoryPath() throws -> String
+    /// A saved scope of exactly the account home becomes all folders with the
+    /// home kept below it. Returns whether anything was saved.
+    func migrateHomeDefaultScopeToAllFolders() throws -> Bool
+    /// Adds or removes only the all-folders entry. The saved folders stay.
+    func setAllFoldersScope(_ enabled: Bool) throws
     func registerService() throws
     func unregisterService() async throws
     func openSystemSettingsLoginItems()
@@ -62,11 +69,61 @@ extension PetOnboardingAdapting {
     func initializeDefaultProjectScopeIfMissing() throws {
         throw CoordinatorError("pet_onboarding_unavailable", "default working folder setup is unavailable")
     }
+
+    func accountHomeDirectoryPath() throws -> String {
+        throw CoordinatorError("pet_onboarding_unavailable", "the account home folder is unavailable")
+    }
+
+    func migrateHomeDefaultScopeToAllFolders() throws -> Bool {
+        throw CoordinatorError("pet_onboarding_unavailable", "all-folders setup is unavailable")
+    }
+
+    func setAllFoldersScope(_ enabled: Bool) throws {
+        throw CoordinatorError("pet_onboarding_unavailable", "all-folders setup is unavailable")
+    }
 }
 
 @MainActor
 protocol PetProjectFolderChoosing: AnyObject {
+    /// A folder to add to the Codex working folders.
     func chooseProjectFolder() -> URL?
+    /// The folder a new Claude window opens in. Claude connects in every
+    /// folder, so this choice registers nothing.
+    func chooseClaudeWindowFolder() -> URL?
+}
+
+extension PetProjectFolderChoosing {
+    /// A chooser with one panel answers both questions with it.
+    func chooseClaudeWindowFolder() -> URL? { chooseProjectFolder() }
+}
+
+/// Why the folder panel is shown. Its wording must not suggest that opening a
+/// Claude window adds a project for the service to watch.
+enum PetProjectFolderPanelPurpose: Equatable, Sendable {
+    case codexProject, claudeWindow
+
+    var title: String {
+        switch self {
+        case .codexProject: PetL10n.text("Choose a Blabee Project", korean: "Blabee 프로젝트 선택")
+        case .claudeWindow: PetL10n.text("Choose a Folder for the New Claude Window", korean: "새 Claude 창을 열 폴더 선택")
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .codexProject:
+            PetL10n.text("Choose a project folder for the background service to watch.", korean: "백그라운드 서비스가 관찰할 프로젝트 폴더를 선택하세요.")
+        case .claudeWindow:
+            PetL10n.text("A connected Claude window opens in this folder. The folder is not registered with Blabee.", korean: "이 폴더에서 연결된 새 Claude 창을 엽니다. 폴더를 Blabee에 등록하지는 않습니다.")
+        }
+    }
+
+    var prompt: String {
+        switch self {
+        case .codexProject: PetL10n.text("Add Project", korean: "프로젝트 추가")
+        case .claudeWindow: PetL10n.text("Open Here", korean: "여기서 열기")
+        }
+    }
 }
 
 @MainActor
@@ -76,9 +133,16 @@ final class PetLiveOnboardingAdapter: PetOnboardingAdapting {
     private let service: SMAppService
     private let environment: ProductServiceEnvironment
     private let settingsWriter: ProductServiceSettingsWriter
+    private let accountHome: @MainActor () throws -> String
 
-    init() throws {
-        let environment = try ProductServiceEnvironment.live()
+    convenience init() throws {
+        try self.init(environment: ProductServiceEnvironment.live(),
+                      accountHome: { try PetLiveOnboardingAdapter.accountHomeDirectory() })
+    }
+
+    /// The product adapter over a given environment. `accountHome` stands in
+    /// for the OS account record; the app itself always uses `init()`.
+    init(environment: ProductServiceEnvironment, accountHome: @escaping @MainActor () throws -> String) throws {
         guard ProductInvocationResolver.isExpectedAppBundle(environment.invocation) else {
             throw CoordinatorError(
                 "pet_onboarding_unavailable",
@@ -87,6 +151,7 @@ final class PetLiveOnboardingAdapter: PetOnboardingAdapting {
         }
         service = SMAppService.agent(plistName: Self.servicePlistName)
         self.environment = environment
+        self.accountHome = accountHome
         settingsWriter = ProductServiceSettingsWriter()
     }
 
@@ -112,9 +177,26 @@ final class PetLiveOnboardingAdapter: PetOnboardingAdapting {
         // Avoid even resolving the default when the user already saved a scope.
         // The writer checks again under its lock and publishes without replacing.
         guard try configuredProjectPathsIfPresent() == nil else { return }
-        _ = try settingsWriter.initializeIfMissing(
-            defaultProject: Self.accountHomeDirectory(),
-            environment: environment
+        // All folders, with the home kept below it: a build without all
+        // folders still works in the home, and so does turning all folders off.
+        _ = try settingsWriter.updateAllFolders(
+            .initializeIfMissing, home: accountHome(), environment: environment
+        )
+    }
+
+    func accountHomeDirectoryPath() throws -> String {
+        try ProductServiceSettingsWriter.normalizedProjectPath(accountHome())
+    }
+
+    func migrateHomeDefaultScopeToAllFolders() throws -> Bool {
+        try settingsWriter.updateAllFolders(
+            .migrateHomeDefault, home: accountHome(), environment: environment
+        ).changed
+    }
+
+    func setAllFoldersScope(_ enabled: Bool) throws {
+        _ = try settingsWriter.updateAllFolders(
+            enabled ? .enable : .disable, home: accountHome(), environment: environment
         )
     }
 
@@ -198,11 +280,14 @@ final class PetUnavailableOnboardingAdapter: PetOnboardingAdapting {
 
 @MainActor
 final class PetOpenPanelProjectFolderChooser: PetProjectFolderChoosing {
-    func chooseProjectFolder() -> URL? {
+    func chooseProjectFolder() -> URL? { choose(for: .codexProject) }
+    func chooseClaudeWindowFolder() -> URL? { choose(for: .claudeWindow) }
+
+    private func choose(for purpose: PetProjectFolderPanelPurpose) -> URL? {
         let panel = NSOpenPanel()
-        panel.title = PetL10n.text("Choose a Blabee Project", korean: "Blabee 프로젝트 선택")
-        panel.message = PetL10n.text("Choose a project folder for the background service to watch.", korean: "백그라운드 서비스가 관찰할 프로젝트 폴더를 선택하세요.")
-        panel.prompt = PetL10n.text("Add Project", korean: "프로젝트 추가")
+        panel.title = purpose.title
+        panel.message = purpose.message
+        panel.prompt = purpose.prompt
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false

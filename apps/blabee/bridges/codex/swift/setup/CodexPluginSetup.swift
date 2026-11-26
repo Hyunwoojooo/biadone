@@ -98,6 +98,11 @@ enum CodexPluginSetupState: Sendable, Equatable {
 }
 
 protocol CodexPluginSetupManaging: Sendable {
+    /// The version of the Plugin inside this app, read from the app's own
+    /// files. It never looks for, checks or runs a Codex executable, so it is
+    /// safe where Codex must not be run. nil when the files cannot be read as
+    /// the app's Plugin.
+    func bundledPluginVersion() async -> String?
     func inspect() async -> CodexPluginSetupState
     func recheckNativeExecutable() async -> CodexPluginSetupState
     func recheckNativeExecutableWithReport() async -> CodexPluginCheckResult
@@ -109,6 +114,8 @@ protocol CodexPluginSetupManaging: Sendable {
 }
 
 extension CodexPluginSetupManaging {
+    func bundledPluginVersion() async -> String? { nil }
+
     func recheckNativeExecutable() async -> CodexPluginSetupState { await inspect() }
 
     func recheckNativeExecutableWithReport() async -> CodexPluginCheckResult {
@@ -1394,6 +1401,13 @@ actor CodexPluginSetupManager: CodexPluginSetupManaging {
                 nativeOperation: operation.nativeOperation
             )
         )
+    }
+
+    /// Reads the same bundled manifests an inspection starts with, and stops
+    /// there: no executable is qualified, no process is run, and `state` is
+    /// left as it is.
+    func bundledPluginVersion() async -> String? {
+        try? bundledConfiguration().pluginVersion
     }
 
     func inspect() async -> CodexPluginSetupState {

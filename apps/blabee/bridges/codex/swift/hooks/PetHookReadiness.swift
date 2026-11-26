@@ -24,11 +24,11 @@ enum PetHookReadinessState: Equatable, Sendable {
     var detail: String {
         switch self {
         case .unchecked:
-            return PetL10n.text("Plugin installation and Hook trust are separate. Choose a project to check. Codex may update existing Hook trust information during the check.", korean: "Plugin 설치와 Hook 신뢰는 별개입니다. 프로젝트를 선택해 확인하세요. 검사 중 Codex가 기존 Hook 신뢰 정보를 갱신할 수 있습니다.")
+            return PetL10n.text("Plugin installation and Hook trust are separate. Check the Hook status. Codex may update existing Hook trust information during the check.", korean: "Plugin 설치와 Hook 신뢰는 별개입니다. Hook 상태를 확인해 주세요. 검사 중 Codex가 기존 Hook 신뢰 정보를 갱신할 수 있습니다.")
         case .checking:
-            return PetL10n.text("Checking the selected project's four Blabee Hooks. Codex may update existing Hook trust information.", korean: "선택한 프로젝트의 Blabee Hook 4개를 확인합니다. Codex가 기존 Hook 신뢰 정보를 갱신할 수 있습니다.")
+            return PetL10n.text("Checking the four Blabee Hooks. Codex may update existing Hook trust information.", korean: "Blabee Hook 4개를 확인합니다. Codex가 기존 Hook 신뢰 정보를 갱신할 수 있습니다.")
         case .trusted:
-            return PetL10n.text("The selected project's four Hooks are enabled and trusted. Verify actual card receipt and delivery to the original conversation with a new request.", korean: "선택한 프로젝트의 Hook 4개가 활성화되고 신뢰된 상태입니다. 실제 카드 수신과 원래 대화로의 선택 전달은 새 요청으로 확인하세요.")
+            return PetL10n.text("The four Blabee Hooks are enabled and trusted. Verify actual card receipt and delivery to the original conversation with a new request.", korean: "Blabee Hook 4개가 활성화되고 신뢰된 상태입니다. 실제 카드 수신과 원래 대화로의 선택 전달은 새 요청으로 확인하세요.")
         case .reviewRequired:
             return PetL10n.text("Open /hooks in Codex, review the source and commands of Blabee Hooks, then trust and enable them. You can check again here.", korean: "Codex에서 /hooks를 열고 Blabee Hook의 출처와 명령을 검토한 뒤 신뢰·활성화하세요. 이 화면에서 다시 확인할 수 있습니다.")
         case let .unavailable(code):
@@ -37,7 +37,7 @@ enum PetHookReadinessState: Equatable, Sendable {
             }
             switch code {
             case "hook_project_unavailable":
-                return PetL10n.text("The project folder could not be found. Choose a project and check again.", korean: "검사할 프로젝트 폴더를 찾지 못했습니다. 사용할 프로젝트를 선택한 뒤 다시 확인하세요.")
+                return PetL10n.text("The folder to check could not be found. Review the folder settings and check again.", korean: "검사할 폴더를 찾지 못했습니다. 폴더 설정을 확인한 뒤 다시 확인하세요.")
             case "plugin_not_installed", "plugin_disabled":
                 return PetL10n.text("Connect and enable the Blabee Plugin before checking Hook status.", korean: "Blabee Plugin을 먼저 연결·활성화한 뒤 Hook 상태를 확인하세요.")
             case "plugin_version_mismatch", "plugin_layout_invalid",

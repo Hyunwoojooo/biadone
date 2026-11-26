@@ -23,6 +23,31 @@ struct PetCodexSettingsSummary: Equatable, Sendable {
     }
 }
 
+/// What Settings → Projects shows for the saved Codex scope. All folders is a
+/// switch; its saved "/" entry is never listed as a folder.
+struct PetProjectScopeSettings: Equatable, Sendable {
+    /// The switch. Never shown as on for a scope that could not be read.
+    let allFoldersEnabled: Bool
+    /// Saved folders below the all-folders entry. They stay saved while it is on.
+    let folders: [String]
+    /// Adding and removing folders. Hidden while all folders is on.
+    let showsFolderEditing: Bool
+    /// Explains the dimmed list while all folders is on.
+    let listCaption: String?
+
+    init(configuredPaths: [String], areAuthoritative: Bool) {
+        let allFolders = areAuthoritative && CoordinatorProjectScope.isAllFolders(configuredPaths)
+        let saved = areAuthoritative
+            ? configuredPaths.filter { $0 != CoordinatorProjectScope.allFoldersPath } : []
+        allFoldersEnabled = allFolders
+        folders = saved
+        showsFolderEditing = areAuthoritative && !allFolders
+        listCaption = !allFolders ? nil : saved.isEmpty
+            ? PetL10n.text("If you turn this off, no folder is left to receive from.", korean: "끄면 선택지를 받을 폴더가 없습니다.")
+            : PetL10n.text("If you turn this off, choices come only from these folders.", korean: "끄면 이 폴더에서만 받습니다.")
+    }
+}
+
 /// Air settings keeps the existing model operations and drafts; tabs only change presentation.
 struct PetSettingsView: View {
     @ObservedObject private var localization = PetLocalization.shared
@@ -348,6 +373,35 @@ struct PetSettingsView: View {
         .petInsetSurface()
     }
 
+    /// Off and undecided look the same here: nothing is maintained until the
+    /// user turns it on. Turning it on checks once at once, so the switch
+    /// waits while another connection operation runs.
+    private var connectionAutoMaintainSetting: some View {
+        let setting = PetConnectionAutoMaintainSwitch(
+            consent: viewModel.connectionAutoMaintainConsent,
+            isBusy: viewModel.isOnboardingOperationInFlight
+        )
+        return VStack(alignment: .leading, spacing: 6) {
+            Toggle(isOn: Binding(
+                get: { setting.isOn },
+                set: { viewModel.setConnectionAutoMaintain($0) }
+            )) {
+                Text(PetConnectionAutoMaintainText.title)
+                    .font(.blabee(.callout, weight: .semibold))
+            }
+            .toggleStyle(.switch)
+            .disabled(!setting.canChange)
+            .accessibilityIdentifier("connection-auto-maintain")
+            Text(PetConnectionAutoMaintainText.explanation)
+                .font(.blabee(.caption))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .petInsetSurface()
+    }
+
     private func connectionSettings(scroll: ScrollViewProxy) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             PetConnectionSetupView(viewModel: viewModel)
@@ -425,6 +479,8 @@ struct PetSettingsView: View {
             }
             .id("connection-service")
             .disabled(connectionSetup.isWorking)
+            // Below the per-tool rows, which stay visible without scrolling.
+            connectionAutoMaintainSetting
         }
     }
 
@@ -593,7 +649,9 @@ struct PetSettingsView: View {
 
     private var connectionVerificationSteps: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(PetL10n.text("1. Check that your current Codex working folder is in the project list above. Each worktree is a separate folder.", korean: "1. 현재 Codex 작업 폴더가 위 프로젝트 목록에 포함되는지 확인하세요. 다른 worktree는 별도 폴더입니다."))
+            Text(viewModel.configuredScopeIsAllFolders
+                ? PetL10n.text("1. All folders is on, so there is no folder list to check for your Codex working folder.", korean: "1. 모든 폴더에서 받도록 켜져 있어 Codex 작업 폴더를 따로 확인하지 않아도 됩니다.")
+                : PetL10n.text("1. Check that your current Codex working folder is in the project list above. Each worktree is a separate folder.", korean: "1. 현재 Codex 작업 폴더가 위 프로젝트 목록에 포함되는지 확인하세요. 다른 worktree는 별도 폴더입니다."))
             Text(PetL10n.text("2. Open /hooks in Codex and check that Blabee Hooks are enabled and trusted. If already trusted, the approval dialog may not reappear at startup.", korean: "2. Codex에서 /hooks를 열어 Blabee Hook의 활성·신뢰 상태를 확인하세요. 이미 신뢰했다면 시작할 때 승인 창이 다시 뜨지 않을 수 있습니다."))
             Text("SessionStart · UserPromptSubmit · Stop · PermissionRequest")
                 .font(.caption2.monospaced())
@@ -669,6 +727,10 @@ struct PetSettingsView: View {
 
     private var onboardingProjects: some View {
         VStack(alignment: .leading, spacing: 12) {
+            let settings = PetProjectScopeSettings(
+                configuredPaths: viewModel.configuredProjectPaths,
+                areAuthoritative: viewModel.configuredProjectPathsAreAuthoritative
+            )
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
@@ -678,30 +740,58 @@ struct PetSettingsView: View {
                         Text(PetL10n.text("Codex Working Folders", korean: "Codex 작업 폴더"))
                             .font(.blabee(.body, weight: .semibold))
                     }
-                    Text(PetL10n.text("Choose which working folders can send choices from Codex. Their subfolders are included.", korean: "Codex 선택지를 받을 작업 폴더를 관리합니다. 각 폴더의 하위 경로도 포함됩니다."))
+                    Text(settings.allFoldersEnabled
+                        ? PetL10n.text("Choices arrive from Codex conversations in any folder.", korean: "어느 폴더에서 연 Codex 대화든 선택지를 받습니다.")
+                        : PetL10n.text("Choose which working folders can send choices from Codex. Their subfolders are included.", korean: "Codex 선택지를 받을 작업 폴더를 관리합니다. 각 폴더의 하위 경로도 포함됩니다."))
                         .font(.blabee(.caption))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
-                Button {
-                    Task { await viewModel.chooseAndEnableProject() }
-                } label: {
-                    Label(PetL10n.text("Add Folder", korean: "폴더 추가"), systemImage: "plus")
-                        .fixedSize()
+                if settings.showsFolderEditing {
+                    Button {
+                        Task { await viewModel.chooseAndEnableProject() }
+                    } label: {
+                        Label(PetL10n.text("Add Folder", korean: "폴더 추가"), systemImage: "plus")
+                            .fixedSize()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .petCapsuleButtonBorder()
+                    .controlSize(.small)
+                    .disabled(!viewModel.canEditProjectFolders)
                 }
-                .buttonStyle(.borderedProminent)
-                .petCapsuleButtonBorder()
-                .controlSize(.small)
-                .disabled(!viewModel.canMutateOnboardingProjects)
             }
+
+            // Saved at once, also while the service runs: the restart notice
+            // below then covers applying it.
+            Toggle(isOn: Binding(
+                get: { settings.allFoldersEnabled },
+                set: { viewModel.setAllFoldersScope($0) }
+            )) {
+                Text(PetL10n.text("Receive from All Folders", korean: "모든 폴더에서 받기"))
+                    .font(.blabee(.callout, weight: .semibold))
+            }
+            .toggleStyle(.switch)
+            .disabled(!viewModel.canMutateOnboardingProjects)
+            .accessibilityIdentifier("projects-all-folders")
 
             let scope = PetCodexWorkingFolderScope(
                 paths: viewModel.configuredProjectPaths,
                 areAuthoritative: viewModel.configuredProjectPathsAreAuthoritative,
                 scopeExists: viewModel.configuredProjectScopeExists
             )
-            if scope != .configured {
+            if settings.allFoldersEnabled {
+                if let caption = settings.listCaption {
+                    Text(caption)
+                        .font(.blabee(.caption))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("projects-all-folders-caption")
+                }
+                ForEach(settings.folders, id: \.self) { path in
+                    retainedProjectRow(path)
+                }
+            } else if scope != .configured {
                 projectMessageRow(scope.summary, systemImage: scope == .unverified ? "questionmark.folder" : "folder.badge.plus")
             } else {
                 ForEach(viewModel.configuredProjectPaths, id: \.self) { path in
@@ -1144,11 +1234,43 @@ struct PetSettingsView: View {
             .buttonStyle(.bordered)
             .petCapsuleButtonBorder()
             .controlSize(.small)
-            .disabled(!viewModel.canMutateOnboardingProjects)
+            .disabled(!viewModel.canEditProjectFolders)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .petInsetSurface(cornerRadius: PetPanelVisualStyle.rowRadius)
+    }
+
+    /// A folder kept below all folders: listed for reference, dimmed, with no
+    /// status or removal until all folders is turned off.
+    private func retainedProjectRow(_ path: String) -> some View {
+        let name = URL(fileURLWithPath: path, isDirectory: true).lastPathComponent
+        return HStack(spacing: 12) {
+            Image(systemName: "folder")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Color.secondary)
+                .frame(width: 34, height: 34)
+                .background(Color.secondary.opacity(0.12), in: Circle())
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(name.isEmpty ? path : name)
+                    .font(.blabee(.callout, weight: .semibold))
+                    .lineLimit(1)
+                Text(path)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(path)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityValue(path)
+            Spacer(minLength: 8)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .petInsetSurface(cornerRadius: PetPanelVisualStyle.rowRadius)
+        .opacity(0.55)
     }
 
     private func activeOnlyProjectRow(_ path: String) -> some View {
@@ -1160,7 +1282,7 @@ struct PetSettingsView: View {
                 .background(Color.orange.opacity(0.12), in: Circle())
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text(path)
+                Text(PetProjectScopeText.display(path: path))
                     .font(.caption.monospaced())
                     .lineLimit(1)
                     .truncationMode(.middle)

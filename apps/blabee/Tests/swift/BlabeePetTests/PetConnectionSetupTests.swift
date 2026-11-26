@@ -46,6 +46,8 @@ private final class SetupFixture {
     var disconnectAfterProvider: PetConnectionSetupProvider?
     var inspectionGate: SetupOperationGate?
     var configurationGate: SetupOperationGate?
+    /// Presses of the card's own Connect button that started a connection.
+    var connectButtonPresses = 0
 
     func inspection() -> PetConnectionSetupInspection {
         .init(serviceReady: serviceReady, providers: providers, recommendedProviders: recommended,
@@ -74,7 +76,7 @@ private final class SetupFixture {
             }
             if self.disconnectAfterProvider == provider { self.serviceReady = false }
             if self.failingProviders.contains(provider) { throw SetupFixtureError() }
-        })
+        }, connectButtonPressed: { self.connectButtonPresses += 1 })
     }
 }
 
@@ -654,6 +656,88 @@ struct PetConnectionSetupTests {
 
         #expect(controller.state(for: .claude).sessionEvidence == .unavailable)
         #expect(!controller.canFinish)
+    }
+
+    @Test("Only a press of the Connect button that starts a connection is reported; retries and refreshes are not")
+    func connectButtonPressIsReportedOnce() async {
+        let fixture = SetupFixture()
+        let controller = fixture.makeController()
+        // Nothing is selected yet, so the button cannot start anything.
+        await controller.connect(asConnectButton: true)
+        #expect(fixture.connectButtonPresses == 0 && fixture.calls.isEmpty)
+
+        await controller.refresh()
+        #expect(controller.canConnect && fixture.connectButtonPresses == 0)
+        // Retry, continue after install, and Recheck and Connect.
+        await controller.connect()
+        await controller.connect(while: { true })
+        #expect(fixture.connectButtonPresses == 0 && controller.canFinish)
+
+        await controller.connect(asConnectButton: true)
+        #expect(fixture.connectButtonPresses == 1)
+        // The press is reported before the work, and a press that is turned
+        // away while that work runs is not reported.
+        let gate = SetupOperationGate()
+        fixture.inspectionGate = gate
+        let running = Task { await controller.connect(asConnectButton: true) }
+        #expect(await setupWaitUntil { gate.entered })
+        #expect(fixture.connectButtonPresses == 2 && controller.isWorking)
+        await controller.connect(asConnectButton: true)
+        #expect(fixture.connectButtonPresses == 2)
+        gate.release()
+        await running.value
+        #expect(fixture.connectButtonPresses == 2 && !controller.isWorking)
+    }
+
+    @Test("Automatic connection takes the tools it finds as the saved selection and connects them without a button")
+    func automaticConnectionAdoptsFoundTools() async {
+        let fixture = SetupFixture()
+        fixture.providers[.codex] = .init(status: .needsInstall, detail: "Codex 설치 필요")
+        let store = PetConnectionSetupMemorySelectionStore()
+        let controller = fixture.makeController(store: store)
+
+        await controller.connectAutomatically()
+
+        #expect(fixture.calls == ["inspect", "prepare", "inspect", "configure:claude", "inspect"])
+        #expect(controller.selectedProviders == [.claude] && store.load() == [.claude])
+        #expect(controller.canFinish && fixture.connectButtonPresses == 0)
+    }
+
+    @Test("Automatic connection saves and writes nothing when no tool can connect, and keeps a selection the user made")
+    func automaticConnectionKeepsToWhatIsThere() async {
+        let fixture = SetupFixture()
+        fixture.providers = [.codex: .init(status: .needsInstall), .claude: .init(status: .needsInstall)]
+        let empty = PetConnectionSetupMemorySelectionStore()
+        let none = fixture.makeController(store: empty)
+        await none.connectAutomatically()
+        #expect(fixture.calls == ["inspect"] && empty.load() == nil && none.selectedProviders.isEmpty)
+
+        // A selection the user saved is used as it is, an empty one included.
+        let chosen = SetupFixture()
+        let codexOnly = chosen.makeController(store: PetConnectionSetupMemorySelectionStore(selectedProviders: [.codex]))
+        await codexOnly.connectAutomatically()
+        #expect(chosen.calls.filter { $0.hasPrefix("configure") } == ["configure:codex"])
+        #expect(codexOnly.selectedProviders == [.codex] && codexOnly.canFinish)
+
+        let declined = SetupFixture()
+        let nothing = declined.makeController(store: PetConnectionSetupMemorySelectionStore(selectedProviders: []))
+        await nothing.connectAutomatically()
+        #expect(declined.calls == ["inspect"] && nothing.selectedProviders.isEmpty)
+    }
+
+    @Test("Automatic connection does not start a second operation while one is running")
+    func automaticConnectionIsSingleFlight() async {
+        let fixture = SetupFixture()
+        let controller = fixture.makeController()
+        let gate = SetupOperationGate()
+        fixture.inspectionGate = gate
+        let checking = Task { await controller.refresh() }
+        #expect(await setupWaitUntil { gate.entered })
+        await controller.connectAutomatically()
+        #expect(fixture.calls == ["inspect"] && controller.isWorking)
+        gate.release()
+        await checking.value
+        #expect(!controller.isWorking && fixture.calls == ["inspect"])
     }
 
     @Test("Persistent storage contains only provider intent and preserves an empty selection")

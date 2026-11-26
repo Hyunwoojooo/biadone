@@ -8,6 +8,29 @@ and nonce through MCP, and selected actions arrive through the same session's St
 Use the current prompts at the top of [ACCEPTANCE](ACCEPTANCE.md). Source review and Node tests
 do not establish that the installed app contains these changes.
 
+Connection update, 2026-11-25 (source; installed-app acceptance remains separate;
+design: [ALL_FOLDERS_AUTO_MAINTAIN_DESIGN](../../../features/ALL_FOLDERS_AUTO_MAINTAIN_DESIGN.md)):
+
+- The primary button in the Claude connection settings is now **터미널 자동 연결 켜기**. It starts
+  the app-owned service if it is disabled and saves the zsh setup. It does not ask for a folder
+  and does not open a terminal. Step 1 and 2 of "Enable once" below describe the secondary
+  button, **앱에서 새 Claude 창 열기**, which keeps the folder-and-terminal flow and is the only
+  path for shells without automatic setup.
+- Inspection reports `needsShimRepair` when the exact managed block is still in `.zshrc` but the
+  shim is missing. That is broken setup, not setup the user turned off.
+- Restoring a missing shim under an exact current-format block no longer replaces `.zshrc`:
+  same inode and modification time, no backup. An older-format block is still rewritten in
+  place with one backup. Edited, duplicate or foreign blocks are still rejected.
+- With **연결 자동 유지** on, the app restores a missing shim or refreshes an exact older block
+  once at launch. That repair uses `enable(repairOnly: true)`, which writes nothing when no exact
+  managed block is present at the moment of writing. Otherwise inspection stays read-only: merely opening settings still never
+  migrates the user's shell, and setup the user turned off is never restored.
+- 2026-11-26: first-run onboarding asks for that choice before its setup step ("Codex·Claude 자동 연결",
+  on by default). With it on, the setup step starts the same `enable()` the Connect button starts,
+  once, without a button. With it off, or outside onboarding, a button is still what starts it.
+- Terminal notices use a write that cannot raise. A terminal closed before the launcher exits
+  no longer aborts it (two r93 crash reports on 2026-11-24, `NSFileHandleOperationException`).
+
 Connection fixes, 2026-10-20 (source; installed-app acceptance remains separate):
 
 - **Recheck Connection** targets the new conversation matched by the connection flow,

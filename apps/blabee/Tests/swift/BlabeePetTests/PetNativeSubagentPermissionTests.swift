@@ -204,7 +204,29 @@ func blabeePetNativeSubagentPermissionRejectsSessionCollision(otherProject: Bool
     #expect(throws: (any Error).self) { try PetSnapshot.parse(petTestData(object)) }
 }
 
-@Test("BlabeePet keeps unmarked permission requests bound to an exact session and cwd")
+// The project "/" means all folders. A native child request has no session,
+// so the project match alone decides it, before and after selection.
+@Test("BlabeePet resolves native child requests under the all-folders project",
+      arguments: [false, true])
+func blabeePetNativeSubagentPermissionUnderAllFoldersProject(deliveryPending: Bool) throws {
+    var object = try petNativeSubagentSnapshotObject(deliveryPending: deliveryPending)
+    var projects = try #require(object["projects"] as? [[String: Any]])
+    projects[0]["cwd"] = "/"
+    object["projects"] = projects
+    var requests = try #require(object["permission_requests"] as? [[String: Any]])
+    for cwd in ["/Users/x/a", "/private/tmp/b", "/"] {
+        requests[0]["cwd"] = cwd
+        object["permission_requests"] = requests
+        let snapshot = try PetSnapshot.parse(petTestData(object))
+        let request = try #require(snapshot.permissionRequests.first)
+        #expect(request.isNativeSubagent)
+        #expect(request.deliveryPending == deliveryPending)
+        #expect(request.projectID == "project_native_subagent")
+        #expect(request.cwd == cwd)
+    }
+}
+
+@Test("BlabeePet keeps unmarked permission requests bound to an exact session inside its project")
 func blabeePetNativeSubagentPermissionPreservesLegacyBinding() throws {
     var object = petTestSnapshotObject(
         cards: [],
@@ -215,13 +237,23 @@ func blabeePetNativeSubagentPermissionPreservesLegacyBinding() throws {
     let snapshot = try PetSnapshot.parse(petTestData(object))
     #expect(snapshot.permissionRequests.first?.isNativeSubagent == false)
 
+    // A folder inside the session's project resolves, as the service has
+    // accepted it since 2026-11-14. A sibling folder and a missing session do not.
     var requests = try #require(object["permission_requests"] as? [[String: Any]])
     requests[0]["cwd"] = "/tmp/blabee-pet-native_subagent/nested"
     object["permission_requests"] = requests
+    let nested = try PetSnapshot.parse(petTestData(object))
+    #expect(nested.permissionRequests.first?.isNativeSubagent == false)
+    #expect(nested.permissionRequests.first?.cwd == "/tmp/blabee-pet-native_subagent/nested")
+
+    requests[0]["cwd"] = "/tmp/blabee-pet-native_subagent-sibling"
+    object["permission_requests"] = requests
     #expect(throws: (any Error).self) { try PetSnapshot.parse(petTestData(object)) }
 
-    requests[0]["cwd"] = "/tmp/blabee-pet-native_subagent"
-    object["permission_requests"] = requests
-    object["sessions"] = [[String: Any]]()
-    #expect(throws: (any Error).self) { try PetSnapshot.parse(petTestData(object)) }
+    for cwd in ["/tmp/blabee-pet-native_subagent", "/tmp/blabee-pet-native_subagent/nested"] {
+        requests[0]["cwd"] = cwd
+        object["permission_requests"] = requests
+        object["sessions"] = [[String: Any]]()
+        #expect(throws: (any Error).self) { try PetSnapshot.parse(petTestData(object)) }
+    }
 }

@@ -25,7 +25,10 @@ struct PetHookReadinessView: View {
             Text(viewModel.codexHookReadiness.detail)
                 .font(.blabee(.caption)).foregroundStyle(.secondary)
             if viewModel.hookReadinessProjectPath == nil {
-                Text(PetL10n.text("First add the project you will use with Codex.", korean: "먼저 Codex에서 작업할 프로젝트를 추가하세요."))
+                // Adding a project is the answer only for a chosen or emptied list.
+                Text(viewModel.configuredScopeIsAllFolders
+                    ? PetL10n.text("Unable to find your home folder for this check. Check again shortly.", korean: "검사에 쓸 홈 폴더를 확인하지 못했습니다. 잠시 뒤 다시 확인하세요.")
+                    : PetL10n.text("First add the project you will use with Codex.", korean: "먼저 Codex에서 작업할 프로젝트를 추가하세요."))
                     .font(.blabee(.caption)).foregroundStyle(.secondary)
             }
             HStack {
@@ -37,7 +40,9 @@ struct PetHookReadinessView: View {
             Text(PetL10n.text("Open /hooks in Codex, review Blabee's SessionStart, UserPromptSubmit, Stop, and PermissionRequest Hooks, then check again.", korean: "Codex에서 /hooks를 열어 Blabee의 SessionStart · UserPromptSubmit · Stop · PermissionRequest를 검토한 뒤 다시 확인하세요."))
                 .font(.blabee(.caption2)).foregroundStyle(.secondary)
                 .textSelection(.enabled)
-            Text(PetL10n.text("For Codex windows that were already open, start a new session or reopen with codex resume before checking. This checks only the selected project's current settings.", korean: "이미 열려 있던 Codex는 새 세션이나 codex resume으로 다시 연 뒤 확인하세요. 이 검사는 선택한 프로젝트의 현재 설정만 확인합니다."))
+            Text(viewModel.configuredScopeIsAllFolders
+                ? PetL10n.text("For Codex windows that were already open, start a new session or reopen with codex resume before checking. With all folders on, this check runs in your home folder.", korean: "이미 열려 있던 Codex는 새 세션이나 codex resume으로 다시 연 뒤 확인하세요. 모든 폴더에서 받을 때는 홈 폴더에서 검사합니다.")
+                : PetL10n.text("For Codex windows that were already open, start a new session or reopen with codex resume before checking. This checks only the selected project's current settings.", korean: "이미 열려 있던 Codex는 새 세션이나 codex resume으로 다시 연 뒤 확인하세요. 이 검사는 선택한 프로젝트의 현재 설정만 확인합니다."))
                 .font(.blabee(.caption2)).foregroundStyle(.secondary)
         }
         .fixedSize(horizontal: false, vertical: true)

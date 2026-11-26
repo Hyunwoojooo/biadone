@@ -245,6 +245,7 @@ final class PetApplicationDelegate: NSObject, NSApplicationDelegate {
                     })
             },
             connectionSetupStore: PetConnectionSetupUserDefaultsSelectionStore(),
+            connectionDefaults: .standard,
             onboardingAdapter: onboardingAdapter,
             appService: appService,
             codexPluginSetupManager: codexPluginSetupManager,
@@ -292,6 +293,7 @@ final class PetApplicationDelegate: NSObject, NSApplicationDelegate {
             firstRunController?.onDiagnosticsConsentChanged = { [weak errorDiagnostics] enabled in
                 errorDiagnostics?.setEnabled(enabled)
             }
+            if let firstRunController { viewModel.bindFirstRunConnectionChoice(firstRunController) }
             // An incomplete (or re-shown) onboarding sends neither diagnostics nor
             // usage statistics; finishFirstRun applies the account's saved choices.
             if firstRunController?.isComplete == false {
@@ -361,7 +363,11 @@ final class PetApplicationDelegate: NSObject, NSApplicationDelegate {
             firstRunWindow = window
             window.show()
         } else {
-            startNormalPet()
+            // Connection auto-maintain belongs to an app start whose
+            // onboarding was already complete. Developer invocations have no
+            // onboarding record, and a wizard finished in this run has just
+            // connected, by itself or by hand.
+            startNormalPet(maintainConnections: firstRunController?.isComplete == true)
         }
     }
 
@@ -376,12 +382,12 @@ final class PetApplicationDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func startNormalPet(showPanel: Bool = false) {
+    private func startNormalPet(showPanel: Bool = false, maintainConnections: Bool = false) {
         guard menuBarController == nil, let viewModel else { return }
         viewModel.endFirstRunSetup()
         menuBarController = PetMenuBarController(viewModel: viewModel)
         PetStartupDiagnostics.record(.menuBarReady)
-        viewModel.startPolling()
+        viewModel.startPolling(maintainingConnections: maintainConnections)
         viewModel.startAutomaticUpdateChecks()
         PetStartupDiagnostics.record(.pollingStarted)
         if showPanel { viewModel.requestPanelToggle() }

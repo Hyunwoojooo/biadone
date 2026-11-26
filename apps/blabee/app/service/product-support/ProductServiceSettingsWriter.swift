@@ -14,6 +14,21 @@ package enum ProductServiceSettingsAction: String, Equatable {
     }
 }
 
+/// "All folders" is one "/" entry stored above the other enabled projects.
+/// These are the only changes that may write that entry; ordinary folder
+/// updates keep rejecting the filesystem root.
+package enum ProductServiceAllFoldersChange: Equatable, Sendable {
+    /// No saved configuration becomes `["/", home]`. A saved one is kept.
+    case initializeIfMissing
+    /// Exactly `[home]` becomes `["/", home]`. Anything else, including no
+    /// saved configuration, is kept.
+    case migrateHomeDefault
+    /// Adds "/" above the saved list. No saved configuration becomes `["/", home]`.
+    case enable
+    /// Removes only "/". The list below it is kept.
+    case disable
+}
+
 package struct ProductServiceSettingsResult: Equatable {
     package let changed: Bool
     package let status: String
@@ -156,6 +171,122 @@ package struct ProductServiceSettingsWriter {
             }
             return Self.initializationResult(project: project, enabledProjects: [project], changed: true)
         }
+    }
+
+    /// The only path that writes the "/" entry: `update(action: .enable)`
+    /// refuses it. Removing it is not exclusive to this path, because
+    /// `update(action: .disable)` removes any saved entry it is given, "/"
+    /// included. A saved list that the change does not name stays byte for
+    /// byte as it is, and an unreadable configuration is an error, never a
+    /// missing one.
+    package func updateAllFolders(
+        _ change: ProductServiceAllFoldersChange,
+        home rawHome: String,
+        environment: ProductServiceEnvironment
+    ) throws -> ProductServiceSettingsResult {
+        let allFolders = CoordinatorProjectScope.allFoldersPath
+        let paths = try ProductServiceBootstrap.resolvePaths(environment: environment)
+        let home = try Self.normalizeProjectPath(rawHome)
+        guard home != allFolders else {
+            throw CoordinatorError(
+                "project_settings_project_invalid",
+                "the account home cannot be the filesystem root"
+            )
+        }
+        // Read without the lock first: a change that never creates a
+        // configuration must not create its folder or lock file either, and an
+        // unusable home is rejected before anything is created.
+        if try ProductServiceBootstrap.loadEnabledProjectsIfPresent(
+            applicationSupport: paths.applicationSupport
+        ) == nil {
+            switch change {
+            case .migrateHomeDefault, .disable:
+                return Self.allFoldersResult(enabledProjects: [], changed: false)
+            case .initializeIfMissing, .enable:
+                try Self.requireRealProjectDirectory(home)
+            }
+        }
+        return try withLockedConfiguration(paths: paths) { directories in
+            let saved = try ProductServiceBootstrap.loadEnabledProjectsIfPresent(
+                directoryDescriptor: directories.config, fileName: paths.config.lastPathComponent
+            )
+            let target: [String]?
+            switch change {
+            case .initializeIfMissing:
+                target = saved == nil ? [allFolders, home] : nil
+            case .migrateHomeDefault:
+                target = saved == [home] ? [allFolders, home] : nil
+            case .enable:
+                if let saved {
+                    target = saved.contains(allFolders) ? nil : saved + [allFolders]
+                } else {
+                    target = [allFolders, home]
+                }
+            case .disable:
+                if let saved, saved.contains(allFolders) {
+                    target = saved.filter { $0 != allFolders }
+                } else {
+                    target = nil
+                }
+            }
+            guard let target else {
+                try synchronizeUnchangedDirectory(directories.config)
+                return Self.allFoldersResult(enabledProjects: saved ?? [], changed: false)
+            }
+            guard target.count <= ProductServiceBootstrap.maximumEnabledProjects else {
+                throw CoordinatorError(
+                    "product_service_config_invalid",
+                    "the service config cannot contain more than 256 enabled projects"
+                )
+            }
+            let updated = target.sorted(by: Self.utf8Precedes)
+            let data = try Self.encode(enabledProjects: updated)
+            guard saved == nil else {
+                try writeAtomically(
+                    data,
+                    directoryDescriptor: directories.config,
+                    destinationName: paths.config.lastPathComponent
+                )
+                return Self.allFoldersResult(enabledProjects: updated, changed: true)
+            }
+            try Self.requireRealProjectDirectory(home)
+            do {
+                try writeAtomically(
+                    data,
+                    directoryDescriptor: directories.config,
+                    destinationName: paths.config.lastPathComponent,
+                    createOnly: true
+                )
+            } catch ProductServiceSettingsPublicationError.alreadyExists {
+                // Same rule as initializeIfMissing: a configuration created by
+                // a writer outside our locks is authoritative and is kept.
+                guard let current = try ProductServiceBootstrap.loadEnabledProjectsIfPresent(
+                    directoryDescriptor: directories.config, fileName: paths.config.lastPathComponent
+                ) else {
+                    throw Self.unsafeConfiguration("the concurrently created service config disappeared")
+                }
+                try Self.verifyDirectoryChain(directories)
+                try synchronizeUnchangedDirectory(directories.config)
+                return Self.allFoldersResult(enabledProjects: current, changed: false)
+            }
+            return Self.allFoldersResult(enabledProjects: updated, changed: true)
+        }
+    }
+
+    /// The form a path takes once saved, for comparing against a saved list.
+    package static func normalizedProjectPath(_ rawPath: String) throws -> String {
+        try normalizeProjectPath(rawPath)
+    }
+
+    private static func allFoldersResult(
+        enabledProjects: [String], changed: Bool
+    ) -> ProductServiceSettingsResult {
+        let allFolders = CoordinatorProjectScope.allFoldersPath
+        return ProductServiceSettingsResult(
+            changed: changed,
+            status: enabledProjects.contains(allFolders) ? "enabled" : "disabled",
+            project: allFolders, enabledProjects: enabledProjects
+        )
     }
 
     private static func initializationResult(

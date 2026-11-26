@@ -1,3 +1,4 @@
+import CoordinatorSwift
 import Foundation
 
 /// Presentation only: installation, service connectivity, and card reception are separate evidence.
@@ -48,8 +49,13 @@ struct PetConnectionReadiness: Equatable, Sendable {
         let hasServiceIssue = issue?.isEmpty == false
         let hasCurrentService = serviceConnected && !serviceIsTransitioning && !hasServiceIssue
         let configured = configuredProjectPaths.map(Set.init)
-        let projectMismatch = hasCurrentService && configured != nil && activeProjectPaths != nil
-            && configured != activeProjectPaths
+        // "/" saved above other folders is all folders. A service applies it
+        // as the one project "/", so both sides compare by what applies.
+        let allFolders = configuredProjectPaths.map(CoordinatorProjectScope.isAllFolders) == true
+        let effectiveConfigured = configuredProjectPaths.map { Set(CoordinatorProjectScope.effective($0)) }
+        let effectiveActive = activeProjectPaths.map { Set(CoordinatorProjectScope.effective(Array($0))) }
+        let projectMismatch = hasCurrentService && effectiveConfigured != nil && effectiveActive != nil
+            && effectiveConfigured != effectiveActive
         let received = hasCurrentService
             ? receivedCardProjectPaths.intersection(activeProjectPaths ?? []) : []
 
@@ -68,7 +74,9 @@ struct PetConnectionReadiness: Equatable, Sendable {
         if projectMismatch {
             projectCheck = Check(
                 id: "projects", title: PetL10n.text("Watched projects", korean: "관찰 프로젝트"),
-                detail: PetL10n.text("Saved project settings differ from the current service. Added or removed folders apply after a service restart.", korean: "저장된 프로젝트 설정과 현재 서비스가 다릅니다. 서비스 재시작 후 추가·제외한 폴더가 적용됩니다."),
+                detail: allFolders
+                    ? PetL10n.text("All folders is saved but the current service has not applied it yet. It applies after a service restart.", korean: "모든 폴더 설정이 저장됐지만 현재 서비스에는 아직 적용되지 않았습니다. 서비스 재시작 후 적용됩니다.")
+                    : PetL10n.text("Saved project settings differ from the current service. Added or removed folders apply after a service restart.", korean: "저장된 프로젝트 설정과 현재 서비스가 다릅니다. 서비스 재시작 후 추가·제외한 폴더가 적용됩니다."),
                 state: .attention
             )
         } else if let configured, configured.isEmpty {
@@ -80,13 +88,16 @@ struct PetConnectionReadiness: Equatable, Sendable {
         } else if let configured, activeProjectPaths != nil, hasCurrentService {
             projectCheck = Check(
                 id: "projects", title: PetL10n.text("Watched projects", korean: "관찰 프로젝트"),
-                detail: PetL10n.text("\(configured.count) registered projects are applied to the service. Only registered folders and their subfolders are included.", korean: "등록된 \(configured.count)개 프로젝트가 서비스에 적용되었습니다. 등록한 폴더와 하위 폴더에서만 동작합니다."),
+                detail: allFolders
+                    ? PetL10n.text("All folders is applied to the service.", korean: "모든 폴더가 서비스에 적용되었습니다.")
+                    : PetL10n.text("\(configured.count) registered projects are applied to the service. Only registered folders and their subfolders are included.", korean: "등록된 \(configured.count)개 프로젝트가 서비스에 적용되었습니다. 등록한 폴더와 하위 폴더에서만 동작합니다."),
                 state: .confirmed
             )
         } else {
             projectCheck = Check(
                 id: "projects", title: PetL10n.text("Watched projects", korean: "관찰 프로젝트"),
                 detail: configured == nil ? PetL10n.text("Project settings have not been checked yet.", korean: "프로젝트 설정을 아직 확인하지 못했습니다.")
+                    : allFolders ? PetL10n.text("All folders is saved. Application to the current service has not been checked yet.", korean: "모든 폴더로 저장되어 있습니다. 현재 서비스 적용 여부는 확인 전입니다.")
                     : PetL10n.text("\(configured!.count) projects are saved. Application to the current service has not been checked yet.", korean: "프로젝트 \(configured!.count)개가 저장되어 있습니다. 현재 서비스 적용 여부는 확인 전입니다."),
                 state: .pending
             )
@@ -96,7 +107,9 @@ struct PetConnectionReadiness: Equatable, Sendable {
         let cardCheck = Check(
             id: "card", title: PetL10n.text("Actual choice cards", korean: "실제 선택 카드"),
             detail: received.isEmpty
-                ? PetL10n.text("This app has no verified card-receipt record. Try a new request in a registered project. Delivery of the choice back to Codex is not determined automatically.", korean: "이 앱에서 확인한 카드 수신 기록이 없습니다. 등록한 프로젝트에서 새 요청으로 확인하세요. 선택 결과의 Codex 반환은 자동 판정하지 않습니다.")
+                ? (allFolders
+                    ? PetL10n.text("This app has no verified card-receipt record. Try a new Codex request. Delivery of the choice back to Codex is not determined automatically.", korean: "이 앱에서 확인한 카드 수신 기록이 없습니다. 새 Codex 요청으로 확인하세요. 선택 결과의 Codex 반환은 자동 판정하지 않습니다.")
+                    : PetL10n.text("This app has no verified card-receipt record. Try a new request in a registered project. Delivery of the choice back to Codex is not determined automatically.", korean: "이 앱에서 확인한 카드 수신 기록이 없습니다. 등록한 프로젝트에서 새 요청으로 확인하세요. 선택 결과의 Codex 반환은 자동 판정하지 않습니다."))
                 : PetL10n.text("\(receivedDescription) Overall Hook status and delivery of the choice back to Codex are not determined automatically.", korean: "\(receivedDescription) Hook 전체 상태와 선택 결과의 Codex 반환은 자동 판정하지 않습니다."),
             state: received.isEmpty ? .pending : .confirmed
         )
@@ -160,13 +173,17 @@ struct PetConnectionReadiness: Equatable, Sendable {
         } else if received.isEmpty {
             recommendation = Recommendation(
                 status: .awaitingVerification, title: PetL10n.text("Setup ready · Verify operation", korean: "설정 준비됨 · 동작 확인 필요"),
-                detail: PetL10n.text("This app has no verified card-receipt record. Check /hooks in Codex, then send a new request in a registered project.", korean: "이 앱에서 확인한 카드 수신 기록이 없습니다. Codex에서 /hooks 상태를 확인하고 등록한 프로젝트에서 새 요청을 보내세요."),
+                detail: allFolders
+                    ? PetL10n.text("This app has no verified card-receipt record. Check /hooks in Codex, then send a new request.", korean: "이 앱에서 확인한 카드 수신 기록이 없습니다. Codex에서 /hooks 상태를 확인하고 새 요청을 보내세요.")
+                    : PetL10n.text("This app has no verified card-receipt record. Check /hooks in Codex, then send a new request in a registered project.", korean: "이 앱에서 확인한 카드 수신 기록이 없습니다. Codex에서 /hooks 상태를 확인하고 등록한 프로젝트에서 새 요청을 보내세요."),
                 nextStep: .verifyInCodex, nextStepTitle: PetL10n.text("Verify in Codex", korean: "Codex에서 동작 확인")
             )
         } else {
             recommendation = Recommendation(
                 status: .receiving, title: PetL10n.text("Choice card received", korean: "선택 카드 수신 확인"),
-                detail: PetL10n.text("\(receivedDescription) Other projects have not been verified. Delivery of the choice back to Codex is not determined automatically.", korean: "\(receivedDescription) 다른 프로젝트까지 검증된 것은 아니며, 선택 결과의 Codex 반환은 자동 판정하지 않습니다."),
+                detail: received.contains(CoordinatorProjectScope.allFoldersPath)
+                    ? PetL10n.text("\(receivedDescription) Delivery of the choice back to Codex is not determined automatically.", korean: "\(receivedDescription) 선택 결과의 Codex 반환은 자동 판정하지 않습니다.")
+                    : PetL10n.text("\(receivedDescription) Other projects have not been verified. Delivery of the choice back to Codex is not determined automatically.", korean: "\(receivedDescription) 다른 프로젝트까지 검증된 것은 아니며, 선택 결과의 Codex 반환은 자동 판정하지 않습니다."),
                 nextStep: .verifyInCodex, nextStepTitle: PetL10n.text("How to Verify Selection Delivery", korean: "선택 반환 확인 방법")
             )
         }
@@ -235,6 +252,10 @@ struct PetConnectionReadiness: Equatable, Sendable {
 
     private static func receivedDescription(_ paths: Set<String>) -> String {
         guard let first = paths.sorted().first else { return "" }
+        // Cards under all folders carry the "/" project, which is not a folder name.
+        if paths.contains(CoordinatorProjectScope.allFoldersPath) {
+            return PetL10n.text("This app received a choice card. The scope is all folders.", korean: "이 앱에서 선택 카드 수신을 확인했습니다. 범위는 모든 폴더입니다.")
+        }
         let project = URL(fileURLWithPath: first).lastPathComponent
         let scope = paths.count == 1 ? PetL10n.text("\(project) project", korean: "\(project) 프로젝트") : PetL10n.text("\(project) and \(paths.count - 1) other projects", korean: "\(project) 외 \(paths.count - 1)개 프로젝트")
         return PetL10n.text("This app received a choice card from \(scope).", korean: "이 앱에서 \(scope)의 선택 카드 수신을 확인했습니다.")

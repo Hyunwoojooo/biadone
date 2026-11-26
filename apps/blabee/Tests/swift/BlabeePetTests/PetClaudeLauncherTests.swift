@@ -241,6 +241,45 @@ struct PetClaudeLauncherTests {
         #expect(script.contains("quoted form of (contents of argumentValue)"))
     }
 
+    @Test("Opening a Claude window asks once for the folder to open in, not for a project to add")
+    func connectionAsksForWindowFolderOnce() async throws {
+        let fixture = try PetClaudeLaunchFixture()
+        defer { fixture.cleanup() }
+        let observed = PetClaudeLaunchObservations()
+        let launcher = fixture.launcher(openTerminal: { _ in observed.opened() })
+        let chooser = PetClaudeWindowFolderChooser(fixture.project)
+        let receipt = try await launcher.startConnection(projectFolderChooser: chooser,
+            service: fixture.runtime.service, nativeSessionID: UUID(), terminal: .terminal)
+        #expect(receipt?.project == fixture.project)
+        #expect(chooser.windowChoices == 1 && chooser.projectChoices == 0)
+        #expect(observed.openCount == 1)
+        // A chooser that knows only the project panel is still asked exactly once.
+        var choices = 0
+        _ = try await launcher.startConnection(
+            projectFolderChooser: PetClaudeTestFolderChooser(fixture.project) { choices += 1 },
+            service: fixture.runtime.service, nativeSessionID: UUID(), terminal: .terminal)
+        #expect(choices == 1 && observed.openCount == 2)
+    }
+
+    @Test("The Claude window folder panel says where the window opens and registers nothing")
+    func windowFolderPanelCopy() {
+        PetL10n.$languageOverride.withValue(.korean) {
+            let window = PetProjectFolderPanelPurpose.claudeWindow
+            #expect(window.title == "새 Claude 창을 열 폴더 선택")
+            #expect(window.message == "이 폴더에서 연결된 새 Claude 창을 엽니다. 폴더를 Blabee에 등록하지는 않습니다.")
+            #expect(window.prompt == "여기서 열기")
+            #expect(!(window.title + window.message + window.prompt).contains("프로젝트"))
+            // Adding a Codex project keeps its own wording.
+            let project = PetProjectFolderPanelPurpose.codexProject
+            #expect(project.title == "Blabee 프로젝트 선택" && project.prompt == "프로젝트 추가")
+            #expect(project.message == "백그라운드 서비스가 관찰할 프로젝트 폴더를 선택하세요.")
+        }
+        PetL10n.$languageOverride.withValue(.english) {
+            #expect(PetProjectFolderPanelPurpose.claudeWindow.prompt == "Open Here")
+            #expect(PetProjectFolderPanelPurpose.codexProject.prompt == "Add Project")
+        }
+    }
+
     @Test("Connection folder cancellation returns no launch receipt and has no side effects")
     func cancelConnection() async throws {
         let observed = PetClaudeLaunchObservations()
@@ -386,6 +425,17 @@ private final class PetClaudeTestFolderChooser: PetProjectFolderChoosing {
         self.onChoose = onChoose
     }
     func chooseProjectFolder() -> URL? { onChoose(); return project }
+}
+
+/// Tells the two panels apart: adding a project and opening a Claude window.
+@MainActor
+private final class PetClaudeWindowFolderChooser: PetProjectFolderChoosing {
+    let project: URL?
+    private(set) var projectChoices = 0
+    private(set) var windowChoices = 0
+    init(_ project: URL?) { self.project = project }
+    func chooseProjectFolder() -> URL? { projectChoices += 1; return project }
+    func chooseClaudeWindowFolder() -> URL? { windowChoices += 1; return project }
 }
 
 private final class PetClaudeLaunchObservations: @unchecked Sendable {

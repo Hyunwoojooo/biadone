@@ -20,12 +20,14 @@ struct PetDecisionLayoutIdentity: Sendable, Equatable {
         let status = model.snapshot?.providerStatus
         let outcome = status?.latestOutcome
         let notice = model.selectionDeliveryNotice
+        let maintenance = model.visibleConnectionMaintenanceNotice
         let texts = [
             interaction.summary, interaction.suggestionKindLabel, model.presentationTitle,
             model.providerPendingResultDescription ?? "", outcome?.selectionID ?? "",
             outcome?.status ?? "", outcome?.summary ?? "", model.lastError ?? "",
             model.visibleShortcutDiagnostic ?? "", model.providerDiagnostic ?? "",
             notice?.id.uuidString ?? "", notice?.title ?? "", notice?.detail ?? "",
+            maintenance?.id.uuidString ?? "", maintenance?.message ?? "", maintenance?.detail ?? "",
             String(model.eventQueueCount), String(model.displayedEventQueuePosition ?? 0),
         ] + interaction.actionChoices.flatMap { [String($0.slot), $0.displayTitle, $0.disabledReason ?? ""] }
         let flags = [
@@ -35,6 +37,7 @@ struct PetDecisionLayoutIdentity: Sendable, Equatable {
             model.supportsDecisionDismissal, model.provider == .codex,
             model.hasVisibleStatusMessage, notice?.requiresCodexRecheck == true,
             notice?.nativeRecheckSucceeded == true, model.isCodexPluginOperationInFlight,
+            maintenance?.opensConnectionSettings == true, maintenance?.isOffer == true,
         ]
         return Self(interaction: interaction.identity,
                     providerContext: model.captureProviderActionContext(), language: language,
@@ -158,6 +161,9 @@ struct PetRootView: View {
             if let notice = viewModel.selectionDeliveryNotice {
                 selectionDeliveryMessage(notice)
             }
+            if let notice = viewModel.visibleConnectionMaintenanceNotice {
+                connectionMaintenanceMessage(notice)
+            }
             if let error = viewModel.lastError {
                 Text(error)
                     .foregroundStyle(.red)
@@ -227,6 +233,50 @@ struct PetRootView: View {
         .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
         .fixedSize(horizontal: false, vertical: true)
         .accessibilityIdentifier("selection-delivery-notice")
+    }
+
+    /// What connection auto-maintain found or did. The buttons only save the
+    /// user's choice, open Settings → Connection, or close the notice.
+    private func connectionMaintenanceMessage(_ notice: PetConnectionMaintenanceNotice) -> some View {
+        let tint = notice.isInformational ? PetAirPalette.accent(for: colorScheme) : Color.orange
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(notice.message)
+                .font(.blabee(.caption, weight: .semibold))
+                .fixedSize(horizontal: false, vertical: true)
+            if let detail = notice.detail {
+                Text(detail)
+                    .foregroundStyle(PetAirPalette.secondary(for: colorScheme))
+                    .lineLimit(3)
+                    .help(detail)
+            }
+            HStack(spacing: 8) {
+                if notice.isOffer {
+                    Button(PetConnectionAutoMaintainText.turnOn) { viewModel.setConnectionAutoMaintain(true) }
+                        .disabled(viewModel.isOnboardingOperationInFlight)
+                        .accessibilityIdentifier("connection-maintenance-turn-on")
+                    Button(PetConnectionAutoMaintainText.notNow) { viewModel.setConnectionAutoMaintain(false) }
+                        .accessibilityIdentifier("connection-maintenance-not-now")
+                } else {
+                    if notice.opensConnectionSettings {
+                        Button(PetConnectionAutoMaintainText.openConnectionSettings) {
+                            viewModel.openConnectionSettings(fromMaintenanceNotice: notice.id)
+                        }
+                        .accessibilityIdentifier("connection-maintenance-open-settings")
+                    }
+                    Button(PetConnectionAutoMaintainText.close) {
+                        viewModel.dismissConnectionMaintenanceNotice(notice.id)
+                    }
+                    .accessibilityIdentifier("connection-maintenance-dismiss")
+                }
+            }
+            .buttonStyle(PetAirButtonStyle())
+            .controlSize(.small)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityIdentifier("connection-maintenance-notice")
     }
 
     private var screenMode: PetPanelScreenMode {
@@ -912,7 +962,7 @@ struct PetRootView: View {
                 Text(PetL10n.text("Session  \(interaction.identity.binding.sessionID)", korean: "세션  \(interaction.identity.binding.sessionID)"))
                     .font(.caption.monospaced())
                     .foregroundStyle(PetAirPalette.secondary(for: colorScheme))
-                Text(PetL10n.text("Path  \(interaction.cwd)", korean: "경로  \(interaction.cwd)"))
+                Text(PetProjectScopeText.pathLine(interaction.cwd))
                     .font(.caption.monospaced())
                     .foregroundStyle(PetAirPalette.secondary(for: colorScheme))
             }

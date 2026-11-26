@@ -85,6 +85,7 @@ let blabeeCoordinatorSources: [String] = [
     "app/account/ProductAccess.swift",
     "app/coordination/BlabeeSuggestionModeStore.swift",
     "app/coordination/PetClaudeConnection.swift",
+    "app/coordination/PetConnectionAutoMaintain.swift",
     "app/coordination/PetConnectionSetup.swift",
     "app/coordination/PetViewModel.swift",
     "app/entrypoints/main.swift",

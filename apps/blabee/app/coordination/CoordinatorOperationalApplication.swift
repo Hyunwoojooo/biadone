@@ -728,8 +728,11 @@ public actor CoordinatorOperationalApplication {
             formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
             return try RFC3339Instant(formatter.string(from: Date()))
         }
-        for rawPath in enabledProjectPaths {
-            guard let path = try? Self.normalizedPath(rawPath) else { continue }
+        // "/" stored beside other folders means all folders, and then it is the
+        // only project: with several, a conversation that moves between
+        // folders would end in `session_project_conflict`.
+        let normalizedPaths = enabledProjectPaths.compactMap { try? Self.normalizedPath($0) }
+        for path in CoordinatorProjectScope.effective(normalizedPaths) {
             projects[path] = Project(
                 projectID: ids("project"),
                 path: path,

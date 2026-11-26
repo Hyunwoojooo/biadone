@@ -1,6 +1,75 @@
 import AppKit
 import SwiftUI
 
+/// What the Claude detail offers. Terminal auto-connect is the main way to
+/// connect and asks for no folder: Claude connects in every folder. Opening a
+/// window from the app stays as the second way, and is the only one where zsh
+/// setup cannot be used (bash, fish, a linked .zshrc and so on).
+struct ClaudeAutoConnectSettingsPresentation: Equatable {
+    static var enableTitle: String {
+        PetL10n.text("Turn On Terminal Auto-Connect", korean: "터미널 자동 연결 켜기")
+    }
+    static var enableDetail: String {
+        PetL10n.text("Run claude as usual in a new zsh terminal and it connects to Blabee in any folder. There is no folder to choose.", korean: "새 zsh 터미널에서 평소처럼 claude를 실행하면 어느 폴더에서든 Blabee에 연결됩니다. 폴더를 고르지 않아도 됩니다.")
+    }
+    static var openWindowTitle: String {
+        PetL10n.text("Open a New Claude Window from the App", korean: "앱에서 새 Claude 창 열기")
+    }
+
+    let status: String
+    /// Guidance once saved, or why the main button cannot be used.
+    let detail: String?
+    /// Done by the same rule as the shared setup card's Claude row.
+    let isReady: Bool
+    let canEnable: Bool
+    let canOpenWindow: Bool
+    /// Terminal auto-connect cannot be made ready here, but a window can open.
+    let windowIsOnlyOption: Bool
+
+    var openWindowDetail: String {
+        let choose = PetL10n.text("Choose a working folder to open a new connected Claude window there.", korean: "작업 폴더를 선택하면 그 폴더에서 연결된 새 Claude 창을 엽니다.")
+        guard windowIsOnlyOption else { return choose }
+        return PetL10n.text("Terminal auto-connect cannot be used in this environment. Open a connected Claude window from the app instead. ", korean: "이 환경에서는 터미널 자동 연결을 쓸 수 없습니다. 대신 앱에서 연결된 새 Claude 창을 열 수 있습니다. ") + choose
+    }
+
+    init(inspection: ClaudeAutoConnectSetup.Inspection?, setup: PetConnectionSetupProviderState,
+         supportsSetup: Bool, isBusy: Bool, canStartWindow: Bool, hasTerminal: Bool) {
+        let saved = inspection?.automaticConnectionReady == true
+        isReady = saved && setup.status == .configured
+        canEnable = supportsSetup && !isBusy && !saved && inspection?.canEnable == true
+        canOpenWindow = supportsSetup && canStartWindow && hasTerminal
+        windowIsOnlyOption = inspection.map { !saved && !$0.canEnable && $0.canLaunch } ?? false
+
+        func label(_ english: String, _ korean: String) -> String {
+            PetL10n.text("Terminal auto-connect: \(english)", korean: "터미널 자동 연결: \(korean)")
+        }
+        let needsAttention = label("needs attention", "확인 필요")
+        guard let inspection else {
+            status = label("checking", "확인 중"); detail = nil
+            return
+        }
+        if isReady {
+            status = label("on", "켜짐")
+            detail = PetL10n.text("Run claude in a new terminal.", korean: "새 터미널에서 claude를 실행하세요.")
+        } else if saved || !supportsSetup {
+            // Saved but not confirmed by the shared card, or not the installed
+            // app: its explanation says what is still missing.
+            status = inspection.isEnabled ? needsAttention : label("off", "꺼짐")
+            detail = setup.detail.isEmpty ? nil : setup.detail
+        } else if !inspection.canEnable {
+            status = !inspection.isEnabled && inspection.issue == .unsupportedShell
+                ? label("unavailable", "사용할 수 없음") : needsAttention
+            detail = inspection.detail
+        } else if inspection.needsShimRepair {
+            status = label("needs repair", "복구 필요"); detail = inspection.detail
+        } else if inspection.isEnabled {
+            status = label("needs update", "업데이트 필요"); detail = inspection.detail
+        } else {
+            status = label("off", "꺼짐"); detail = nil
+        }
+    }
+}
+
 /// Configuration and verified session readiness are deliberately separate.
 /// The controller lives with the model so closing settings does not lose a
 /// pending launch or mistake another conversation's ACK for this one.
@@ -23,8 +92,33 @@ struct ClaudeAutoConnectSettingsView: View {
         VStack(alignment: .leading, spacing: 10) {
             currentConnections
             Divider()
-            Text(PetL10n.text("New Claude Connection", korean: "새 Claude 연결")).font(.blabee(.body, weight: .semibold))
-            Text(PetL10n.text("Choose a working folder to prepare the required settings and open a new connected Claude window.", korean: "작업 폴더를 선택하면 필요한 설정을 준비하고 연결된 새 Claude 창을 엽니다."))
+            // Main way to connect: no folder, no window, only shell setup.
+            Text(PetL10n.text("Terminal Auto-Connect", korean: "터미널 자동 연결")).font(.blabee(.body, weight: .semibold))
+            Text(ClaudeAutoConnectSettingsPresentation.enableDetail)
+                .font(.blabee(.caption)).foregroundStyle(.secondary)
+            Label(presentation.status, systemImage: presentation.isReady ? "checkmark.circle.fill" : "circle.dotted")
+                .font(.blabee(.caption, weight: .semibold))
+                .foregroundStyle(presentation.isReady ? Color.green : Color.primary)
+                .accessibilityIdentifier("claude-terminal-auto-connect-status")
+            if let detail = presentation.detail {
+                Text(detail).font(.blabee(.caption)).foregroundStyle(.secondary)
+            }
+            if let issue = viewModel.claudeTerminalAutoConnectIssue {
+                Text(issue).font(.blabee(.caption))
+            }
+            HStack(spacing: 8) {
+                Button(ClaudeAutoConnectSettingsPresentation.enableTitle) {
+                    Task { await viewModel.enableClaudeTerminalAutoConnect() }
+                }
+                .buttonStyle(.borderedProminent).petCapsuleButtonBorder()
+                .disabled(!presentation.canEnable)
+                .accessibilityIdentifier("claude-terminal-auto-connect-enable")
+                if connection.isWorking, !isOpeningWindow { ProgressView().controlSize(.small) }
+            }
+            Divider()
+            // Second way: the app opens a window in a folder the person picks.
+            Text(ClaudeAutoConnectSettingsPresentation.openWindowTitle).font(.blabee(.body, weight: .semibold))
+            Text(presentation.openWindowDetail)
                 .font(.blabee(.caption)).foregroundStyle(.secondary)
             if !terminals.isEmpty {
                 Picker(PetL10n.text("Terminal to use", korean: "사용할 터미널"), selection: $terminal) {
@@ -47,27 +141,19 @@ struct ClaudeAutoConnectSettingsView: View {
                     .accessibilityIdentifier("claude-connection-status")
                 Text(connection.detail).font(.blabee(.caption))
             }
-            if let inspection = connection.inspection {
-                Text(inspection.isEnabled ? PetL10n.text("Terminal auto-connect settings: saved", korean: "터미널 자동 연결 설정: 저장됨") : PetL10n.text("Terminal auto-connect settings: not saved", korean: "터미널 자동 연결 설정: 저장 안 됨"))
-                    .font(.blabee(.caption)).foregroundStyle(.secondary)
-                if !inspection.isEnabled, !inspection.canEnable, inspection.canLaunch {
-                    Text(inspection.detail).font(.blabee(.caption)).foregroundStyle(.secondary)
-                }
-            }
             if connection.launchUnconfirmed {
                 Text(PetL10n.text("Unable to confirm the window-opening response. Check any opened Claude window and macOS app-control prompts. Checking for the same session's response will continue.", korean: "창 열기 응답을 확인하지 못했습니다. 이미 열린 Claude 창과 macOS의 앱 제어 허용 요청을 확인해 주세요. 같은 세션의 연결 응답을 계속 확인합니다."))
                     .font(.blabee(.caption)).foregroundStyle(.secondary)
             }
             if connection.delayed, connection.isWaiting {
-                Text(PetL10n.text("No response yet. Check requests in the opened Claude window, then choose New Claude Connection if needed.", korean: "아직 응답이 없습니다. 열린 Claude 창의 요청을 확인한 뒤, 필요하면 새 Claude 연결을 선택해 주세요."))
+                Text(PetL10n.text("No response yet. Check requests in the opened Claude window, then choose Open a New Claude Window from the App again if needed.", korean: "아직 응답이 없습니다. 열린 Claude 창의 요청을 확인한 뒤, 필요하면 앱에서 새 Claude 창 열기를 다시 선택해 주세요."))
                     .font(.blabee(.caption)).foregroundStyle(.secondary)
             }
             HStack(spacing: 8) {
-                Button(connection.phase == .idle ? PetL10n.text("Claude connection", korean: "Claude 연결") : PetL10n.text("New Claude Connection", korean: "새 Claude 연결")) {
+                Button(ClaudeAutoConnectSettingsPresentation.openWindowTitle) {
                     Task { await viewModel.connectClaudeSession(terminal: terminal) }
                 }
-                .buttonStyle(.borderedProminent).petCapsuleButtonBorder()
-                .disabled(!connection.canStart || terminals.isEmpty || !viewModel.supportsClaudeConnectionSetup)
+                .disabled(!presentation.canOpenWindow)
                 .accessibilityIdentifier("claude-connect")
                 if connection.phase == .needsSelection {
                     Button(PetL10n.text("View Connected Session", korean: "연결한 세션 보기")) { Task { await viewModel.showConnectedClaudeSession() } }
@@ -77,7 +163,7 @@ struct ClaudeAutoConnectSettingsView: View {
                     Button(PetL10n.text("Recheck Connection", korean: "연결 다시 확인")) { Task { await viewModel.recheckConnectedClaudeSession() } }
                         .disabled(!viewModel.canRecheckConnectedClaudeSession)
                 }
-                if connection.isWorking { ProgressView().controlSize(.small) }
+                if connection.isWorking, isOpeningWindow { ProgressView().controlSize(.small) }
             }
             .buttonStyle(.bordered).petCapsuleButtonBorder()
             DisclosureGroup(PetL10n.text("Terminal Auto-Connect Settings", korean: "터미널 자동 연결 설정")) {
@@ -128,6 +214,19 @@ struct ClaudeAutoConnectSettingsView: View {
         .task { detectTerminals(); await viewModel.refreshConnectionSetup() }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("claude-auto-connect-settings")
+    }
+
+    private var presentation: ClaudeAutoConnectSettingsPresentation {
+        .init(inspection: connection.inspection, setup: viewModel.connectionSetup.state(for: .claude),
+              supportsSetup: viewModel.supportsClaudeConnectionSetup,
+              isBusy: viewModel.isOnboardingOperationInFlight,
+              canStartWindow: connection.canStart, hasTerminal: !terminals.isEmpty)
+    }
+
+    /// The window flow is in one of its own working phases. Other busy time
+    /// (inspection, saving shell setup) belongs to terminal auto-connect.
+    private var isOpeningWindow: Bool {
+        [.configuring, .preparingService, .openingTerminal].contains(connection.phase)
     }
 
     private var sessionEntries: [PetProviderInboxSession] {

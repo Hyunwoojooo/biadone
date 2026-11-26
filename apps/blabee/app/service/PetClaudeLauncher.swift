@@ -147,7 +147,8 @@ struct PetClaudeLauncher: Sendable {
     private func launch(projectFolderChooser: any PetProjectFolderChoosing, service: ServiceContext,
                         nativeSessionID: UUID?, terminal: ClaudeInstalledLauncher.TerminalApplication,
                         validateService: @MainActor () throws -> Void) async throws -> LaunchPlan? {
-        guard let project = projectFolderChooser.chooseProjectFolder() else { return nil }
+        // Where the window opens. Claude has no folder list to add this to.
+        guard let project = projectFolderChooser.chooseClaudeWindowFolder() else { return nil }
         try validateService()
         try Task.checkCancellation()
         // The chooser is main-actor UI; signature/filesystem checks and the

@@ -171,10 +171,17 @@ final class PetFirstRunController: ObservableObject {
     @Published var acceptsTerms = false
     @Published var usageStatisticsEnabled = false
     @Published var errorDiagnosticsEnabled = false
+    /// Whether the setup step connects the installed tools by itself and
+    /// Blabee keeps them connected. It is asked on the step before the setup
+    /// step and kept by `onConnectionChoiceSaved`, never in the onboarding file.
+    @Published var connectsToolsAutomatically = true
 
     let legalDocuments: PetFirstRunLegalDocuments?
     var onComplete: (() -> Void)?
     var onDiagnosticsConsentChanged: ((Bool) -> Void)?
+    /// Told the connection choice each time the step that asks for it is
+    /// saved, before the setup step is shown.
+    var onConnectionChoiceSaved: ((Bool) -> Void)?
     private let store: any PetFirstRunStoring
     private let now: () -> Date
     private var state = PetFirstRunState()
@@ -315,6 +322,7 @@ final class PetFirstRunController: ObservableObject {
         next.dataSharingPreferences = nil
         next.step = .setup
         guard persist(next) else { return false }
+        onConnectionChoiceSaved?(connectsToolsAutomatically)
         step = .setup
         // The saved, account-bound choice applies before the first connection
         // attempt. Draft toggles and failed receipt writes cannot enable it.
@@ -338,6 +346,7 @@ final class PetFirstRunController: ObservableObject {
         next.step = .setup
         guard persist(next) else { return false }
         acceptsTerms = false
+        onConnectionChoiceSaved?(connectsToolsAutomatically)
         step = .setup
         onDiagnosticsConsentChanged?(next.dataSharingPreferences?.errorDiagnosticsEnabled == true)
         return true

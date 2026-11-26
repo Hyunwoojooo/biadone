@@ -20,6 +20,22 @@ See the [README](README.md) for the current download and setup instructions.
 
 ## App updates
 
+### r97 (Unreleased)
+
+#### Changed
+
+- **All folders by default.** The default scope of the Codex connection is now all folders instead of the home folder. Codex conversations opened outside the home folder, such as under `/tmp` or on an external disk, get cards too. If connection auto-maintain is on, a setting that holds only the home folder is moved to all folders once, the next time the app starts, and the Pet tells you it did. If it is off, you can turn all folders on yourself in Settings. A setting with folders you chose, or one you left empty, is not changed. Turn off "Receive from All Folders" in the Projects tab of Settings to receive only from the saved folders.
+- **Scope of approval cards.** With all folders, an approval request for a command that runs outside the home folder also appears as a card in the Pet. The card shows the actual folder.
+- **Connecting Claude no longer asks for a folder.** "Turn On Terminal Auto-Connect" saves the setup without choosing a folder or opening a window. After that, `claude` in a new terminal connects from any folder. Choosing a folder and opening a new window is still available as "Open a New Claude Window from the App".
+- **A new install connects without a button.** The data sharing screen of first-run setup has a new "Connect Codex and Claude Automatically" item, on by default. If you continue with it on, the next screen connects your installed tools without you choosing "Connect". It installs the Blabee Plugin in Codex and adds a connection block to `~/.zshrc` for Claude. With the item off, you choose "Connect" as before. Reviewing `/hooks` in Codex and running `claude` in a new terminal are still yours to do.
+- **Connection auto-maintain.** On a new install the item above is this setting: continue with it on and it is on, continue with it off and it is off. If you were already using Blabee, the Pet asks once whether to turn it on, and choosing "Connect" before you answer turns it on. While it is on, Blabee checks the connection once each time the app starts, recreates a missing Claude connection file and updates setup that is in an older format. If an app update changed the Codex Plugin, or the Claude setup needs your attention, the Pet shows a notice. Auto-maintain at app start never installs or updates the Codex Plugin: you update it from the notice, and reviewing `/hooks` is still yours to do. You can turn it off in the Connection tab of Settings; while it is off, setup changes only when you press a button, as before.
+
+#### Fixed
+
+- **The Pet stopped on an approval request from a subfolder.** When an approval request arrived for a command running in a subfolder of a registered folder, the Pet rejected the whole screen update. The card now appears normally.
+- **Crash report when a terminal was closed.** If the terminal of a Claude window closed first, the Blabee launcher exited abnormally while writing a notice. The conversation was not affected, but a crash report was left behind. That no longer happens.
+- **Restoring the connection file no longer rewrites `.zshrc`.** When the Blabee block in `.zshrc` is intact, only the connection file is recreated and `.zshrc` is left untouched.
+
 ### r96 (Unreleased)
 
 #### Changed

@@ -96,7 +96,8 @@ Blabee.app/Contents/MacOS/blabee-coordinator service
 `schema_version = "1.0"`과 절대 경로 배열 `enabled_projects`만 허용하고,
 설정 디렉터리 `0700`·파일 `0600`·현재 사용자 소유·non-symlink 조건을 요구한다.
 설정이 없으면 service reader는 활성 프로젝트 0개로 해석하며 읽기 과정에서 파일을
-자동 생성하지 않는다. 앱에는
+자동 생성하지 않는다. `enabled_projects`에 `/`가 있으면 모든 폴더를 뜻하고, 서비스는
+프로젝트를 `/` 하나만 만든다(2026-11-25, `engine/routing/CoordinatorProjectScope.swift`). 앱에는
 `Contents/Library/LaunchAgents/com.biadone.blabee.coordinator.plist`가 정적으로
 포함되지만 아직 등록되지 않아 자동 시작하지 않는다. 실제 `service` 실행은 제품
 Keychain과 저장소를 사용할 수 있으므로 로컬 자격 명령으로 실행하지 않는다.

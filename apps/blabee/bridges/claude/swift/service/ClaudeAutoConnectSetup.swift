@@ -25,6 +25,14 @@ actor ClaudeAutoConnectSetup {
         /// An exact older block is owned and removable, but needs explicit
         /// migration before promising coverage after login-shell PATH changes.
         let needsSetupRefresh: Bool
+        /// The exact Blabee block (current or older format) is still in
+        /// .zshrc but the connection file (shim) is gone, so `claude` in a
+        /// terminal silently runs unconnected. This is broken setup, unlike
+        /// setup the user turned off, where the block is gone too. It reports
+        /// the files only: `enable()` can restore the shim only while
+        /// `canEnable` is also true. Edited or duplicate blocks, and a shim
+        /// left without its block, are `.manualReview` and never set this.
+        let needsShimRepair: Bool
 
         /// Configuration is usable in a new supported shell. This never proves
         /// that a running Claude conversation has acknowledged its connection.
@@ -34,11 +42,13 @@ actor ClaudeAutoConnectSetup {
 
         init(isEnabled: Bool, canEnable: Bool, canDisable: Bool, detail: String,
              canLaunch: Bool = false, shellName: String = "zsh",
-             savedExecutableAvailable: Bool = true, issue: Issue? = nil, needsSetupRefresh: Bool = false) {
+             savedExecutableAvailable: Bool = true, issue: Issue? = nil, needsSetupRefresh: Bool = false,
+             needsShimRepair: Bool = false) {
             self.isEnabled = isEnabled; self.canEnable = canEnable; self.canDisable = canDisable
             self.detail = detail; self.canLaunch = canLaunch; self.shellName = shellName
             self.savedExecutableAvailable = savedExecutableAvailable; self.issue = issue
             self.needsSetupRefresh = needsSetupRefresh
+            self.needsShimRepair = needsShimRepair
         }
     }
 
@@ -94,11 +104,19 @@ actor ClaudeAutoConnectSetup {
                 return enabled(launchFailure: launchFailure, savedExecutableAvailable: savedExecutableAvailable,
                                needsSetupRefresh: snapshot.needsBlockRefresh)
             }
-            return disabled(launchFailure: launchFailure)
+            // An exact block without its shim is broken setup, not setup the
+            // user turned off. Reading it changes nothing.
+            return disabled(launchFailure: launchFailure, needsShimRepair: snapshot.hasOrphanedManagedBlock)
         } catch { return rejected(error, launchFailure: launchFailure) }
     }
 
-    func enable() async -> Inspection {
+    /// `repairOnly` is for a caller that found broken setup earlier and was
+    /// not asked to turn setup on: it restores a connection file or updates
+    /// an older block only while the exact Blabee block is in .zshrc. When
+    /// the block is gone (never saved, or removed since the caller looked)
+    /// it writes nothing and reports the setup as it is. What needs a manual
+    /// check is refused either way.
+    func enable(repairOnly: Bool = false) async -> Inspection {
         let launch = qualifiedLaunch(), launchFailure = launch.failure
         // Cancellation before this actor begins the write must not create a
         // setup simply because the caller was queued behind another operation.
@@ -112,6 +130,8 @@ actor ClaudeAutoConnectSetup {
             let initial = try startupSnapshot()
             if let launchFailure { throw launchFailure }
             guard let claude = launch.claude else { throw Failure.executableUnavailable }
+            // Setup that is not there gets no folder and no lock file either.
+            if repairOnly, try !snapshot().hasManagedBlock { return disabled(launchFailure: nil) }
             let root = try openDirectory(directory, create: true, privateLeaf: true)
             defer { close(root) }
             let bin = try openDirectory(binDirectory, create: true, privateLeaf: true)
@@ -136,21 +156,34 @@ actor ClaudeAutoConnectSetup {
                 return enabled(launchFailure: nil, savedExecutableAvailable: savedExecutableAvailable,
                                needsSetupRefresh: current.needsBlockRefresh)
             }
+            // Under the lock the block may have gone since the look above.
+            // Past this point an enable creates setup; a repair must not.
+            if repairOnly, !current.hasManagedBlock { return disabled(launchFailure: nil) }
             guard current.startupURL == initial.url, current.startup == initial.file else { throw Failure.manualReview }
             let bytes = Self.shimBytes(coordinator: coordinator.path, claude: claude.path,
                 startup: current.startupURL.path, originallyMissing: current.startup == nil)
             let created = try writeExclusive(parent: bin, name: "claude", bytes: bytes, mode: 0o700)
             do {
-                try backup(current.startup, root: root)
-                var newBytes = current.startup?.bytes ?? Data()
-                if current.hasOrphanedManagedBlock {
-                    newBytes = try updatingBlock(in: newBytes)
+                if current.hasOrphanedManagedBlock, !current.needsBlockRefresh {
+                    // The exact current block is reused as it stands: the
+                    // startup file is not replaced (same inode and time) and
+                    // nothing is backed up. An editor saving it meanwhile
+                    // still stops the repair, as a replacement would.
+                    try beforeStartupReplace?()
+                    let latest = try startupSnapshot()
+                    guard latest.url == current.startupURL, latest.file == current.startup else { throw Failure.manualReview }
                 } else {
-                    newBytes.append(Data(Self.managedBlock(binPath: binDirectory.path).utf8))
+                    try backup(current.startup, root: root)
+                    var newBytes = current.startup?.bytes ?? Data()
+                    if current.hasOrphanedManagedBlock {
+                        // An exact older block is rewritten in place.
+                        newBytes = try updatingBlock(in: newBytes)
+                    } else {
+                        newBytes.append(Data(Self.managedBlock(binPath: binDirectory.path).utf8))
+                    }
+                    // The atomic replacement checks for concurrent startup edits.
+                    try replaceStartup(current, bytes: newBytes, root: root)
                 }
-                // Restoring a missing shim reuses the exact block. The same
-                // atomic replacement still checks for concurrent startup edits.
-                try replaceStartup(current, bytes: newBytes, root: root)
                 try verifyDirectory(root, at: directory)
                 try verifyDirectory(bin, at: binDirectory)
                 guard let actual = try readFile(parent: bin, name: "claude", limit: 32 * 1_024),
@@ -176,7 +209,9 @@ actor ClaudeAutoConnectSetup {
         let launchFailure = qualifiedLaunch().failure
         do {
             let initial = try snapshot()
-            guard initial.shim != nil else { return disabled(launchFailure: launchFailure) }
+            guard initial.shim != nil else {
+                return disabled(launchFailure: launchFailure, needsShimRepair: initial.hasOrphanedManagedBlock)
+            }
             let root = try openDirectory(directory, privateLeaf: true)
             defer { close(root) }
             let bin = try openDirectory(binDirectory, privateLeaf: true)
@@ -184,8 +219,9 @@ actor ClaudeAutoConnectSetup {
             let lock = try acquireLock(root)
             defer { flock(lock, LOCK_UN); close(lock) }
             let current = try snapshot()
-            guard let shim = current.shim, let startup = current.startup,
-                  let owned = current.owned else { return disabled(launchFailure: launchFailure) }
+            guard let shim = current.shim, let startup = current.startup, let owned = current.owned else {
+                return disabled(launchFailure: launchFailure, needsShimRepair: current.hasOrphanedManagedBlock)
+            }
             let remaining = try removingBlock(from: startup.bytes)
             try backup(startup, root: root)
             if owned.originallyMissing && remaining.isEmpty {
@@ -240,6 +276,9 @@ actor ClaudeAutoConnectSetup {
         let owned: Owned?
         let hasOrphanedManagedBlock: Bool
         let needsBlockRefresh: Bool
+        /// The exact Blabee block is in the startup file, with or without
+        /// its connection file. Owned setup was read through that block.
+        var hasManagedBlock: Bool { owned != nil || hasOrphanedManagedBlock }
     }
 
     private func snapshot() throws -> Snapshot {
@@ -653,19 +692,24 @@ actor ClaudeAutoConnectSetup {
             needsSetupRefresh: needsSetupRefresh)
     }
 
-    private func disabled(launchFailure: Failure?) -> Inspection {
-        guard supportsShellSetup else { return unsupportedShell(launchFailure: launchFailure) }
-        let detail = launchFailure.map(unavailableDetail)
-            ?? PetL10n.text("Choose Connect Claude to set up terminal auto-connect and open a new connected Claude session.", korean: "Claude 연결을 누르면 터미널 자동 연결을 설정하고 연결된 새 Claude 세션을 엽니다.")
+    private func disabled(launchFailure: Failure?, needsShimRepair: Bool = false) -> Inspection {
+        guard supportsShellSetup else {
+            return unsupportedShell(launchFailure: launchFailure, needsShimRepair: needsShimRepair)
+        }
+        let detail = launchFailure.map(unavailableDetail) ?? (needsShimRepair
+            ? PetL10n.text("The Blabee block is still in .zshrc, but its connection file is missing, so claude in a terminal does not connect to Blabee now. Choose Turn On Terminal Auto-Connect to create the file again.", korean: ".zshrc의 Blabee 설정은 남아 있지만 연결 파일이 없어서 지금은 터미널의 claude가 Blabee에 연결되지 않습니다. 터미널 자동 연결 켜기를 누르면 연결 파일을 다시 만듭니다.")
+            : PetL10n.text("Choose Turn On Terminal Auto-Connect so that claude in a new zsh terminal connects to Blabee.", korean: "터미널 자동 연결 켜기를 누르면 새 zsh 터미널에서 평소 claude 명령으로 Blabee에 연결되도록 설정합니다."))
         return Inspection(isEnabled: false, canEnable: launchFailure == nil, canDisable: false, detail: detail,
-            canLaunch: launchFailure == nil, shellName: shellName, issue: launchFailure.map(issue(for:)))
+            canLaunch: launchFailure == nil, shellName: shellName, issue: launchFailure.map(issue(for:)),
+            needsShimRepair: needsShimRepair)
     }
 
-    private func unsupportedShell(launchFailure: Failure?) -> Inspection {
+    private func unsupportedShell(launchFailure: Failure?, needsShimRepair: Bool = false) -> Inspection {
         let detail = PetL10n.text("Terminal auto-connect settings do not apply to the current \(shellName) environment. ", korean: "현재 \(shellName) 환경에는 터미널 자동 연결 설정을 적용하지 않습니다. ")
             + (launchFailure.map(unavailableDetail) ?? Self.directLaunchDetail)
         return Inspection(isEnabled: false, canEnable: false, canDisable: false, detail: detail,
-            canLaunch: launchFailure == nil, shellName: shellName, issue: launchFailure.map(issue(for:)) ?? .unsupportedShell)
+            canLaunch: launchFailure == nil, shellName: shellName, issue: launchFailure.map(issue(for:)) ?? .unsupportedShell,
+            needsShimRepair: needsShimRepair)
     }
 
     private func rejected(_ error: Error, launchFailure: Failure?) -> Inspection {

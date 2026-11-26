@@ -113,13 +113,19 @@ private final class ConnectionViewInspectionGate {
 struct PetConnectionSetupViewTests {
     init() throws { try PetTypographyTestResources.register() }
 
-    @Test("Missing scope defaults to home only after verification and an explicit empty scope stays empty")
+    @Test("Missing scope defaults to all folders only after verification and an explicit empty scope stays empty")
     func workingFolderScopePresentation() {
         #expect(PetCodexWorkingFolderScope(paths: [], areAuthoritative: false, scopeExists: false) == .unverified)
         #expect(PetCodexWorkingFolderScope(paths: ["/saved/project"], areAuthoritative: false, scopeExists: true) == .unverified)
+        #expect(PetCodexWorkingFolderScope(paths: ["/"], areAuthoritative: false, scopeExists: true) == .unverified)
         let missing = PetCodexWorkingFolderScope(paths: [], areAuthoritative: true, scopeExists: false)
-        #expect(missing == .homeDefault)
-        #expect(missing.summary.contains("연결하면 홈 폴더와 그 하위 폴더"))
+        #expect(missing == .connectDefault)
+        #expect(missing.summary == "연결하면 모든 폴더에서 사용합니다.")
+        #expect(!missing.advancedHint.contains("추가"))
+        let allFolders = PetCodexWorkingFolderScope(paths: ["/", "/Users/fixture"], areAuthoritative: true, scopeExists: true)
+        #expect(allFolders == .allFolders)
+        #expect(allFolders.summary == "모든 폴더에서 사용합니다.")
+        #expect(!allFolders.advancedHint.contains("추가"))
         let empty = PetCodexWorkingFolderScope(paths: [], areAuthoritative: true, scopeExists: true)
         #expect(empty == .empty)
         #expect(empty.summary == "선택한 작업 폴더가 없어요.")
@@ -129,11 +135,31 @@ struct PetConnectionSetupViewTests {
         #expect(custom == .configured)
         #expect(custom.summary.contains("저장한 작업 폴더"))
         #expect(!custom.summary.contains("홈 폴더"))
+        #expect(!custom.summary.contains("모든 폴더") && !empty.summary.contains("모든 폴더"))
+    }
+
+    @Test("The saved root entry is shown as all folders wherever a path is displayed")
+    func allFoldersDisplayName() {
+        #expect(PetProjectScopeText.display(path: "/") == "모든 폴더")
+        #expect(PetProjectScopeText.display(path: "/Users/fixture/a") == "/Users/fixture/a")
+        // The decision card's path line.
+        #expect(PetProjectScopeText.pathLine("/") == "경로  모든 폴더")
+        #expect(PetProjectScopeText.pathLine("/Users/fixture/a") == "경로  /Users/fixture/a")
+    }
+
+    @Test("Hook review guidance points to a working folder only when folders were chosen")
+    func hookReviewGuidanceFollowsTheScope() {
+        #expect(PetProjectScopeText.hookReviewGuidance(allFolders: false).contains("작업 폴더의 새 Codex 대화"))
+        let allFolders = PetProjectScopeText.hookReviewGuidance(allFolders: true)
+        #expect(!allFolders.contains("작업 폴더"))
+        #expect(allFolders.contains("새 Codex 대화에서 /hooks"))
     }
 
     @Test("English scope copy explains the first Connect default and preserves an explicit empty scope", .petLanguage(.english))
     func englishWorkingFolderScopePresentation() {
-        #expect(PetCodexWorkingFolderScope.homeDefault.summary == "Connect will use your home folder and its subfolders.")
+        #expect(PetCodexWorkingFolderScope.connectDefault.summary == "Connect will use Codex in all folders.")
+        #expect(PetCodexWorkingFolderScope.allFolders.summary == "Codex is used in all folders.")
+        #expect(PetProjectScopeText.display(path: "/") == "All folders")
         #expect(PetCodexWorkingFolderScope.empty.summary == "No working folders are selected.")
         #expect(PetCodexWorkingFolderScope.empty.advancedHint.contains("Add a working folder in Advanced Settings"))
         #expect(!PetCodexWorkingFolderScope.unverified.summary.contains("home folder"))
@@ -610,7 +636,7 @@ struct PetConnectionSetupViewTests {
                 }
                 #expect(stage == expectedStage)
                 if scenario == "home-default" {
-                    #expect(PetConnectionSetupView(viewModel: model).workingFolderScope == .homeDefault)
+                    #expect(PetConnectionSetupView(viewModel: model).workingFolderScope == .connectDefault)
                 } else if scenario == "empty-scope" {
                     #expect(PetConnectionSetupView(viewModel: model).workingFolderScope == .empty)
                 }

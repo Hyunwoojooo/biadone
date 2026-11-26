@@ -270,6 +270,14 @@ struct PetFirstRunView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            // Asked here so that the setup step can connect without a button.
+            // It starts on, so it sits above the options that start off: a
+            // choice that is kept by continuing must be seen without scrolling.
+            Text(PetConnectionAutoMaintainText.firstRunChoiceCaption).font(.blabee(.caption)).foregroundStyle(secondary)
+            consentToggle(PetConnectionAutoMaintainText.firstRunChoiceTitle,
+                          detail: PetConnectionAutoMaintainText.firstRunChoiceDetail,
+                          value: $controller.connectsToolsAutomatically, identifier: "first-run-connection-choice")
+                .padding(18).petInsetSurface()
             Text(PetL10n.text("Optional Ways to Improve Your Experience", korean: "더 나은 사용 경험을 위한 선택")).font(.blabee(.caption)).foregroundStyle(secondary)
             VStack(alignment: .leading, spacing: 16) {
                 consentToggle(PetL10n.text("Send Usage Statistics", korean: "사용 통계 보내기"), detail: PetL10n.text("Usage counts, feature responses, and app version. Original questions and answers are not included.", korean: "사용 횟수, 기능 반응, 앱 버전 등. 질문·답변 원문은 포함하지 않습니다."),
@@ -379,9 +387,12 @@ struct PetFirstRunView: View {
                 Button(PetL10n.text("Connect Codex Plugin", korean: "Codex Plugin 연결")) { Task { await viewModel.connectCodexPlugin() } }
                     .disabled(!viewModel.canConnectCodexPlugin)
                     .accessibilityIdentifier("first-run-connect-plugin")
-                Button(PetL10n.text("Add Project", korean: "프로젝트 추가")) { Task { await viewModel.chooseAndEnableProject() } }
-                    .disabled(!viewModel.canMutateOnboardingProjects)
-                    .accessibilityIdentifier("first-run-add-project")
+                // With all folders on there is no folder to add.
+                if !viewModel.configuredScopeIsAllFolders {
+                    Button(PetL10n.text("Add Project", korean: "프로젝트 추가")) { Task { await viewModel.chooseAndEnableProject() } }
+                        .disabled(!viewModel.canEditProjectFolders)
+                        .accessibilityIdentifier("first-run-add-project")
+                }
             }
             if case .installedNeedsHookReview = viewModel.codexPluginSetupState {
                 PetHookReadinessView(viewModel: viewModel)
@@ -391,7 +402,9 @@ struct PetFirstRunView: View {
                     PetStorageRecoveryView(viewModel: viewModel).padding(.top, 8)
                 }
             }
-            Text(PetL10n.text("Check /hooks in Codex, then send a new request in a registered project. Installation alone does not verify actual delivery.", korean: "Codex에서 /hooks를 확인한 뒤 등록한 프로젝트에서 새 요청을 보내세요. 설치 완료만으로 실제 전달을 확인한 것은 아닙니다."))
+            Text(viewModel.configuredScopeIsAllFolders
+                ? PetL10n.text("Check /hooks in Codex, then send a new request. Installation alone does not verify actual delivery.", korean: "Codex에서 /hooks를 확인한 뒤 새 요청을 보내세요. 설치 완료만으로 실제 전달을 확인한 것은 아닙니다.")
+                : PetL10n.text("Check /hooks in Codex, then send a new request in a registered project. Installation alone does not verify actual delivery.", korean: "Codex에서 /hooks를 확인한 뒤 등록한 프로젝트에서 새 요청을 보내세요. 설치 완료만으로 실제 전달을 확인한 것은 아닙니다."))
                 .font(.blabee(.caption)).foregroundStyle(secondary).fixedSize(horizontal: false, vertical: true)
             if let error = viewModel.onboardingError {
                 Text(error).font(.blabee(.caption)).foregroundStyle(.red).textSelection(.enabled)

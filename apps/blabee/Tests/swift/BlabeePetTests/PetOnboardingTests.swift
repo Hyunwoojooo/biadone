@@ -1,4 +1,5 @@
 import AppKit
+import BlabeeProductSupport
 import CoordinatorSwift
 import Foundation
 import SwiftUI
@@ -20,6 +21,8 @@ private final class PetFakeOnboardingAdapter: PetOnboardingAdapting {
     var configuredPathsError: Error?
     var enableError: Error?
     var disableError: Error?
+    var allFoldersError: Error?
+    var accountHome: String? = "/tmp/blabee-pet-home"
     var blocksUnregister = false
 
     private(set) var statusCalls = 0
@@ -29,6 +32,7 @@ private final class PetFakeOnboardingAdapter: PetOnboardingAdapting {
     private(set) var openSystemSettingsCalls = 0
     private(set) var enabledPaths: [String] = []
     private(set) var disabledPaths: [String] = []
+    private(set) var allFoldersChanges: [Bool] = []
     private var unregisterWaiter: CheckedContinuation<Void, Never>?
 
     func serviceRegistrationState() -> PetServiceRegistrationState {
@@ -76,6 +80,18 @@ private final class PetFakeOnboardingAdapter: PetOnboardingAdapting {
         disabledPaths.append(path)
         if let disableError { throw disableError }
         configuredPaths.removeAll { $0 == path }
+    }
+
+    func accountHomeDirectoryPath() throws -> String {
+        guard let accountHome else { throw PetOnboardingTestError.injected }
+        return accountHome
+    }
+
+    func setAllFoldersScope(_ enabled: Bool) throws {
+        allFoldersChanges.append(enabled)
+        if let allFoldersError { throw allFoldersError }
+        configuredPaths.removeAll { $0 == "/" }
+        if enabled { configuredPaths.insert("/", at: 0) }
     }
 
     func resumeUnregister() {
@@ -1014,4 +1030,230 @@ func petOnboardingDistinguishesActiveOnlyProjectPaths() async throws {
     #expect(viewModel.activeProjectPaths == [activePath])
     #expect(viewModel.activeOnlyProjectPaths == [activePath])
     #expect(await transport.requestCount(type: "get_state") == 0)
+}
+
+private func petAllFoldersSnapshot() throws -> PetSnapshot {
+    var object = petTestSnapshotObject(cards: [])
+    object["projects"] = [["project_id": "project_all", "cwd": "/", "enabled": true] as [String: Any]]
+    return try PetSnapshot.parse(petTestData(object))
+}
+
+@Test("The all-folders switch writes only its own entry and hides folder editing while it is on", .petLanguage(.korean))
+@MainActor
+func petOnboardingAllFoldersSwitch() async throws {
+    let existing = "/tmp/blabee-pet-existing"
+    let adapter = PetFakeOnboardingAdapter()
+    adapter.configuredPaths = [existing]
+    let chooser = PetFakeProjectFolderChooser(result: URL(fileURLWithPath: "/tmp/blabee-pet-new", isDirectory: true))
+    let (viewModel, transport) = petOnboardingViewModel(adapter: adapter, chooser: chooser)
+    await viewModel.refreshOnboarding()
+    #expect(!viewModel.configuredScopeIsAllFolders && viewModel.canEditProjectFolders)
+
+    viewModel.setAllFoldersScope(true)
+    #expect(adapter.allFoldersChanges == [true])
+    #expect(viewModel.configuredProjectPaths == ["/", existing])
+    #expect(viewModel.configuredScopeIsAllFolders)
+    // The folders below stay saved and listed; "/" itself is never a row.
+    #expect(PetProjectScopeSettings(configuredPaths: viewModel.configuredProjectPaths, areAuthoritative: true).folders
+        == [existing])
+    #expect(!viewModel.canEditProjectFolders)
+    // Hidden controls do nothing even if an old view still invokes them.
+    await viewModel.chooseAndEnableProject()
+    await viewModel.disableConfiguredProject(existing)
+    await viewModel.disableConfiguredProject("/")
+    #expect(chooser.calls == 0 && adapter.enabledPaths.isEmpty && adapter.disabledPaths.isEmpty)
+    #expect(viewModel.configuredProjectPaths == ["/", existing])
+
+    viewModel.setAllFoldersScope(false)
+    #expect(adapter.allFoldersChanges == [true, false])
+    #expect(viewModel.configuredProjectPaths == [existing])
+    #expect(!viewModel.configuredScopeIsAllFolders && viewModel.canEditProjectFolders)
+    #expect(adapter.enabledPaths.isEmpty && adapter.disabledPaths.isEmpty)
+    #expect(await transport.requestCount(type: "get_state") == 0)
+}
+
+@Test("The all-folders switch reports a failed save and never writes over an unreadable scope", .petLanguage(.korean))
+@MainActor
+func petOnboardingAllFoldersSwitchFailsClosed() async {
+    let adapter = PetFakeOnboardingAdapter()
+    adapter.configuredPaths = ["/tmp/blabee-pet-existing"]
+    let (viewModel, _) = petOnboardingViewModel(adapter: adapter)
+    await viewModel.refreshOnboarding()
+    adapter.allFoldersError = PetOnboardingTestError.injected
+    viewModel.setAllFoldersScope(true)
+    #expect(adapter.allFoldersChanges == [true])
+    #expect(viewModel.configuredProjectPaths == ["/tmp/blabee-pet-existing"])
+    #expect(!viewModel.configuredScopeIsAllFolders)
+    #expect(viewModel.onboardingError?.contains("injected") == true)
+
+    adapter.allFoldersError = nil
+    adapter.configuredPathsError = PetOnboardingTestError.injected
+    await viewModel.refreshOnboarding()
+    #expect(!viewModel.canMutateOnboardingProjects)
+    viewModel.setAllFoldersScope(true)
+    viewModel.setAllFoldersScope(false)
+    #expect(adapter.allFoldersChanges == [true])
+}
+
+@Test("A saved all-folders scope compares by what the service applies, in both directions", .petLanguage(.korean))
+@MainActor
+func petOnboardingAllFoldersComparesEffectiveScope() async throws {
+    let home = "/tmp/blabee-pet-home"
+    let adapter = PetFakeOnboardingAdapter()
+    adapter.configuredPaths = ["/", home]
+    let (viewModel, _) = petOnboardingViewModel(
+        adapter: adapter,
+        pluginSetupManager: PetFakeCodexPluginSetupManager(inspectState: .installedNeedsHookReview(version: "0.1.0")),
+        hookReadinessManager: PetTrustedOnboardingHookManager()
+    )
+    await viewModel.refreshAllOnboardingSettings()
+    viewModel.applySnapshotForTesting(try petAllFoldersSnapshot())
+    #expect(viewModel.activeProjectPaths == ["/"])
+    #expect(!viewModel.projectSettingsNeedRestart)
+    #expect(viewModel.activeOnlyProjectPaths.isEmpty)
+    #expect(viewModel.connectionReadiness.status == .awaitingVerification)
+    #expect(viewModel.connectionReadiness.checks.first(where: { $0.id == "projects" })?.state == .confirmed)
+    // Hook trust is asked in the account home, and only there.
+    #expect(viewModel.hookReadinessProjectPaths == [home])
+    await viewModel.checkCodexHooks()
+    #expect(viewModel.codexHookReadiness == .trusted)
+    #expect(viewModel.connectionReadiness.checks.first(where: { $0.id == "hooks" })?.detail.contains(home) == true)
+
+    // Turned off while the service still applies all folders.
+    viewModel.setAllFoldersScope(false)
+    #expect(viewModel.configuredProjectPaths == [home])
+    #expect(viewModel.projectSettingsNeedRestart)
+    #expect(viewModel.activeOnlyProjectPaths == ["/"])
+    #expect(viewModel.connectionReadiness.status == .needsRestart)
+
+    // Saved again while a service still applies only the home.
+    viewModel.setAllFoldersScope(true)
+    #expect(!viewModel.projectSettingsNeedRestart)
+    try viewModel.receiveSnapshotDataForTesting(petTestSnapshotData(cards: [PetTestCard(suffix: "home")]))
+    #expect(viewModel.activeProjectPaths == [home])
+    #expect(viewModel.projectSettingsNeedRestart)
+    #expect(viewModel.activeOnlyProjectPaths.isEmpty)
+}
+
+@Test("Settings shows all folders as a switch above a dimmed list, never as a folder row", .petLanguage(.korean))
+func petProjectScopeSettingsPresentation() {
+    let on = PetProjectScopeSettings(configuredPaths: ["/", "/Users/fixture", "/Users/fixture/a"], areAuthoritative: true)
+    #expect(on.allFoldersEnabled)
+    #expect(on.folders == ["/Users/fixture", "/Users/fixture/a"])
+    #expect(!on.showsFolderEditing)
+    #expect(on.listCaption == "끄면 이 폴더에서만 받습니다.")
+
+    let off = PetProjectScopeSettings(configuredPaths: ["/Users/fixture"], areAuthoritative: true)
+    #expect(!off.allFoldersEnabled && off.showsFolderEditing)
+    #expect(off.folders == ["/Users/fixture"] && off.listCaption == nil)
+
+    // Nothing was saved below it: turning it off leaves an empty list.
+    let only = PetProjectScopeSettings(configuredPaths: ["/"], areAuthoritative: true)
+    #expect(only.allFoldersEnabled && only.folders.isEmpty && !only.showsFolderEditing)
+    #expect(only.listCaption == "끄면 선택지를 받을 폴더가 없습니다.")
+
+    let empty = PetProjectScopeSettings(configuredPaths: [], areAuthoritative: true)
+    #expect(!empty.allFoldersEnabled && empty.showsFolderEditing && empty.folders.isEmpty)
+
+    // An unreadable scope is never presented as on, and offers no editing.
+    let unknown = PetProjectScopeSettings(configuredPaths: ["/"], areAuthoritative: false)
+    #expect(!unknown.allFoldersEnabled && !unknown.showsFolderEditing && unknown.folders.isEmpty)
+}
+
+@Test("The product adapter saves all folders above the account home it was given, through the dedicated path")
+@MainActor
+func petLiveOnboardingAdapterAllFolders() throws {
+    let root = URL(fileURLWithPath: "/tmp", isDirectory: true)
+        .appendingPathComponent("pla-\(UUID().uuidString.prefix(8))", isDirectory: true)
+    let applicationSupport = root.appendingPathComponent("Application Support", isDirectory: true)
+    let bundle = root.appendingPathComponent(BlabeeProductProfile.current.appBundleName, isDirectory: true)
+    let home = root.appendingPathComponent("home", isDirectory: true)
+    for directory in [applicationSupport, home,
+                      bundle.appendingPathComponent("Contents/Resources/Contracts/v1", isDirectory: true)] {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+    defer { try? FileManager.default.removeItem(at: root) }
+    let environment = ProductServiceEnvironment(
+        invocation: ProductInvocationEnvironment(
+            bundleIdentifier: BlabeeProductProfile.current.bundleIdentifier,
+            bundleName: BlabeeProductProfile.current.displayName,
+            bundleExecutable: "blabee-coordinator",
+            bundleURL: bundle,
+            executableURL: bundle.appendingPathComponent("Contents/MacOS/blabee-coordinator", isDirectory: false)
+        ),
+        resourceURL: bundle.appendingPathComponent("Contents/Resources", isDirectory: true),
+        applicationSupportURL: applicationSupport
+    )
+    let savedHome = "/private" + home.path
+    let adapter = try PetLiveOnboardingAdapter(environment: environment, accountHome: { home.path })
+
+    #expect(try adapter.configuredProjectPathsIfPresent() == nil)
+    #expect(try adapter.accountHomeDirectoryPath() == savedHome)
+    // Nothing is saved without a scope to change.
+    #expect(try !adapter.migrateHomeDefaultScopeToAllFolders())
+    #expect(try adapter.configuredProjectPathsIfPresent() == nil)
+
+    try adapter.initializeDefaultProjectScopeIfMissing()
+    #expect(try adapter.configuredProjectPathsIfPresent() == ["/", savedHome])
+    try adapter.setAllFoldersScope(false)
+    #expect(try adapter.configuredProjectPathsIfPresent() == [savedHome])
+    // A saved scope never receives the default again.
+    try adapter.initializeDefaultProjectScopeIfMissing()
+    #expect(try adapter.configuredProjectPathsIfPresent() == [savedHome])
+
+    #expect(try adapter.migrateHomeDefaultScopeToAllFolders())
+    #expect(try adapter.configuredProjectPathsIfPresent() == ["/", savedHome])
+    #expect(try !adapter.migrateHomeDefaultScopeToAllFolders())
+    try adapter.setAllFoldersScope(false)
+    try adapter.setAllFoldersScope(true)
+    #expect(try adapter.configuredProjectPathsIfPresent() == ["/", savedHome])
+    // Choosing "/" as an ordinary folder is still refused.
+    var rootError: String?
+    do { try adapter.enableProject(at: "/") } catch { rootError = (error as? CoordinatorError)?.code }
+    #expect(rootError == "project_settings_project_invalid")
+    #expect(try adapter.configuredProjectPathsIfPresent() == ["/", savedHome])
+}
+
+@Test("The Projects tab draws with all folders on, off and with nothing saved below it", .petLanguage(.korean))
+@MainActor
+func petProjectsTabRendersAllFoldersStates() async throws {
+    for saved in [["/", "/tmp/blabee-pet-home", "/projects/very-long-workspace-name/gannet"], ["/"], ["/tmp/blabee-pet-home"]] {
+        let adapter = PetFakeOnboardingAdapter()
+        adapter.configuredPaths = saved
+        let (viewModel, _) = petOnboardingViewModel(adapter: adapter)
+        await viewModel.beginOnboarding()
+        viewModel.selectSettingsTab(.projects)
+        #expect(viewModel.selectedSettingsTab == .projects)
+        viewModel.applySnapshotForTesting(try petAllFoldersSnapshot())
+        let content = PetRootView(viewModel: viewModel, usesSystemGlassSurface: false)
+            .environment(\.colorScheme, .light)
+            .frame(width: PetPanelSizePolicy.width, height: PetPanelSizePolicy.expandedHeight)
+            .background(Color.white)
+        let hosting = NSHostingView(rootView: content)
+        hosting.appearance = NSAppearance(named: .aqua)
+        hosting.frame = NSRect(origin: .zero, size: PetPanelSizePolicy.expandedSize)
+        hosting.layoutSubtreeIfNeeded()
+        let bitmap = try #require(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+        hosting.effectiveAppearance.performAsCurrentDrawingAppearance {
+            hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+        }
+        var sampledColors: Set<String> = []
+        for y in stride(from: bitmap.pixelsHigh / 5, to: bitmap.pixelsHigh * 3 / 5, by: 8) {
+            for x in stride(from: bitmap.pixelsWide / 8, to: bitmap.pixelsWide * 7 / 8, by: 8) {
+                if let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) {
+                    sampledColors.insert("\(Int(color.redComponent * 255)),\(Int(color.greenComponent * 255)),\(Int(color.blueComponent * 255))")
+                }
+            }
+        }
+        // Drawing must not change the saved scope or leave an error behind.
+        #expect(sampledColors.count > 12)
+        #expect(hosting.fittingSize.width <= PetPanelSizePolicy.width + 1)
+        #expect(adapter.allFoldersChanges.isEmpty && adapter.enabledPaths.isEmpty && adapter.disabledPaths.isEmpty)
+        #expect(viewModel.onboardingError == nil)
+        if let directory = ProcessInfo.processInfo.environment["BLABEE_READINESS_RENDER_DIRECTORY"] {
+            let data = try #require(bitmap.representation(using: .png, properties: [:]))
+            try data.write(to: URL(fileURLWithPath: directory, isDirectory: true)
+                .appendingPathComponent("projects-\(saved.count)-\(saved.contains("/") ? "all" : "chosen").png"))
+        }
+    }
 }

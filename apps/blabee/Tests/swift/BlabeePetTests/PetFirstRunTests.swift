@@ -85,6 +85,40 @@ struct PetFirstRunTests {
         #expect(fixture.store.value?.consentReceipt == nil)
     }
 
+    @Test("The connection choice is on by default and is reported only when its step is saved", arguments: [true, false])
+    func connectionChoiceIsReportedWhenSaved(deferred: Bool) {
+        let fixture = FirstRunFixture(legalDocuments: deferred ? .deferred : .placeholder)
+        var reported: [Bool] = []
+        fixture.controller.onConnectionChoiceSaved = { reported.append($0) }
+        fixture.advanceToTerms()
+        #expect(fixture.controller.connectsToolsAutomatically && reported.isEmpty)
+        fixture.controller.acceptsTerms = !deferred
+        let save = { deferred ? fixture.controller.saveDataSharingPreferences() : fixture.controller.acceptTerms() }
+        fixture.store.failSave = true
+        #expect(!save() && reported.isEmpty)
+        fixture.store.failSave = false
+        #expect(save() && reported == [true] && fixture.controller.step == .setup)
+        // Going back and turning it off is a new choice.
+        fixture.controller.back()
+        fixture.controller.connectsToolsAutomatically = false
+        fixture.controller.acceptsTerms = !deferred
+        #expect(save() && reported == [true, false])
+        // The choice is not part of the saved onboarding file.
+        #expect(fixture.store.value?.schemaVersion == 1)
+    }
+
+    @Test("Resuming straight to setup reports no connection choice: the step that asks was not shown")
+    func resumeReportsNoConnectionChoice() {
+        let fixture = FirstRunFixture(legalDocuments: .deferred)
+        fixture.advanceToTerms()
+        #expect(fixture.controller.saveDataSharingPreferences())
+        let resumed = PetFirstRunController(store: fixture.store, legalDocuments: .deferred, now: { FirstRunFixture.date })
+        var reported: [Bool] = []
+        resumed.onConnectionChoiceSaved = { reported.append($0) }
+        resumed.synchronizeAccount(id: FirstRunFixture.accountID, email: nil)
+        #expect(resumed.continueAfterSignIn() && resumed.step == .setup && reported.isEmpty)
+    }
+
     @Test("Account switches revoke deferred choices even if the revocation write fails", arguments: [false, true])
     func deferredAccountSwitchRevokesSavedChoices(writeFails: Bool) {
         let fixture = FirstRunFixture(legalDocuments: .deferred)

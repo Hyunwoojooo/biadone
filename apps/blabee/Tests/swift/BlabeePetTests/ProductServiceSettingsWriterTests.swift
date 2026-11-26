@@ -143,6 +143,18 @@ private func settingsErrorCode<T>(_ operation: () throws -> T) -> String? {
     }
 }
 
+/// Saves a scope in a layout the writer itself never produces, so an unchanged
+/// file can be told apart from one that was rewritten with the same list.
+private func writeSavedProjects(_ projects: [String], fixture: ProductSettingsFixture) throws -> Data {
+    var data = try JSONSerialization.data(
+        withJSONObject: ["schema_version": "1.0", "enabled_projects": projects],
+        options: [.prettyPrinted, .sortedKeys]
+    )
+    data.append(0x0A)
+    try fixture.writeConfigData(data)
+    return data
+}
+
 private func settingsHelperExecutable() throws -> URL {
     let productsDirectory = Bundle(for: ProductSettingsTestBundleToken.self)
         .bundleURL.deletingLastPathComponent()
@@ -452,6 +464,346 @@ struct ProductServiceSettingsWriterTests {
         #expect(results.errors.isEmpty)
         #expect(try ProductServiceBootstrap.loadEnabledProjectsIfPresent(applicationSupport: fixture.applicationSupport)
             == (secondUpdates ? [first.path, second.path] : [first.path]))
+    }
+
+    @Test("all-folders initialization saves the root entry above the account home once, in the unchanged file format")
+    func allFoldersInitializesOnlyWhenMissing() throws {
+        let fixture = try ProductSettingsFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let home = try fixture.project("home"), other = try fixture.project("other")
+        let writer = ProductServiceSettingsWriter()
+        let initialized = try writer.updateAllFolders(
+            .initializeIfMissing, home: home.path, environment: fixture.environment()
+        )
+        #expect(initialized.changed)
+        #expect(initialized.status == "enabled")
+        #expect(initialized.project == "/")
+        #expect(initialized.enabledProjects == ["/", home.path])
+        let original = try Data(contentsOf: fixture.configFile)
+        let object = try StrictJSONTransport.object(from: original)
+        #expect(Set(object.keys) == ["enabled_projects", "schema_version"])
+        #expect(object["schema_version"] as? String == "1.0")
+        #expect(object["enabled_projects"] as? [String] == ["/", home.path])
+        let originalInfo = try metadata(fixture.configFile)
+        #expect(originalInfo.st_mode & 0o7777 == 0o600)
+        #expect(originalInfo.st_nlink == 1)
+        #expect(try ProductServiceBootstrap.resolve(environment: fixture.environment()).enabledProjectPaths
+            == ["/", home.path])
+
+        let repeated = try writer.updateAllFolders(
+            .initializeIfMissing, home: other.path, environment: fixture.environment()
+        )
+        #expect(!repeated.changed)
+        #expect(repeated.enabledProjects == ["/", home.path])
+        #expect(try Data(contentsOf: fixture.configFile) == original)
+        #expect(try metadata(fixture.configFile).st_ino == originalInfo.st_ino)
+        #expect(try fixture.temporaryConfigEntries().isEmpty)
+    }
+
+    @Test("the one-time migration rewrites a scope that is exactly the account home")
+    func allFoldersMigratesExactHome() throws {
+        let fixture = try ProductSettingsFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let home = try fixture.project("home")
+        _ = try writeSavedProjects([home.path], fixture: fixture)
+        let writer = ProductServiceSettingsWriter()
+        let migrated = try writer.updateAllFolders(
+            .migrateHomeDefault, home: home.path, environment: fixture.environment()
+        )
+        #expect(migrated.changed)
+        #expect(migrated.status == "enabled")
+        #expect(migrated.enabledProjects == ["/", home.path])
+        #expect(try ProductServiceBootstrap.loadEnabledProjectsIfPresent(applicationSupport: fixture.applicationSupport)
+            == ["/", home.path])
+        let migratedInfo = try metadata(fixture.configFile)
+        #expect(migratedInfo.st_mode & 0o7777 == 0o600)
+
+        let repeated = try writer.updateAllFolders(
+            .migrateHomeDefault, home: home.path, environment: fixture.environment()
+        )
+        #expect(!repeated.changed)
+        #expect(try metadata(fixture.configFile).st_ino == migratedInfo.st_ino)
+        #expect(try fixture.temporaryConfigEntries().isEmpty)
+    }
+
+    @Test("the one-time migration keeps custom, empty and already migrated scopes byte for byte",
+          arguments: ["subfolder", "home-and-subfolder", "other", "empty", "all-folders", "all-folders-only"])
+    func allFoldersMigrationPreservesChosenScopes(scope: String) throws {
+        let fixture = try ProductSettingsFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let home = try fixture.project("home"), other = try fixture.project("other")
+        let subfolder = home.appendingPathComponent("sub", isDirectory: true)
+        try FileManager.default.createDirectory(at: subfolder, withIntermediateDirectories: false)
+        let saved: [String] = switch scope {
+        case "subfolder": [subfolder.path]
+        case "home-and-subfolder": [home.path, subfolder.path]
+        case "other": [other.path]
+        case "empty": []
+        case "all-folders": ["/", home.path]
+        default: ["/"]
+        }
+        let original = try writeSavedProjects(saved, fixture: fixture)
+        let before = try metadata(fixture.configFile)
+        let result = try ProductServiceSettingsWriter().updateAllFolders(
+            .migrateHomeDefault, home: home.path, environment: fixture.environment()
+        )
+        #expect(!result.changed)
+        #expect(result.enabledProjects == saved)
+        #expect(try Data(contentsOf: fixture.configFile) == original)
+        #expect(try metadata(fixture.configFile).st_ino == before.st_ino)
+        #expect(try fixture.temporaryConfigEntries().isEmpty)
+    }
+
+    @Test("migrating or disabling without a saved scope creates nothing",
+          arguments: [ProductServiceAllFoldersChange.migrateHomeDefault, .disable])
+    func allFoldersNeverCreatesAScopeImplicitly(change: ProductServiceAllFoldersChange) throws {
+        let fixture = try ProductSettingsFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let home = try fixture.project("home")
+        let result = try ProductServiceSettingsWriter().updateAllFolders(
+            change, home: home.path, environment: fixture.environment()
+        )
+        #expect(!result.changed)
+        #expect(result.status == "disabled")
+        #expect(result.enabledProjects.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: fixture.productDirectory.path))
+    }
+
+    @Test("unreadable settings are never repaired or treated as missing by an all-folders change",
+          arguments: [ProductServiceAllFoldersChange.initializeIfMissing, .migrateHomeDefault, .enable, .disable])
+    func allFoldersPreservesUnreadableSettings(change: ProductServiceAllFoldersChange) throws {
+        let fixture = try ProductSettingsFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let home = try fixture.project("home")
+        let original = Data("not JSON".utf8)
+        try fixture.writeConfigData(original)
+        let before = try metadata(fixture.configFile)
+        let writer = ProductServiceSettingsWriter()
+        #expect(settingsErrorCode {
+            try writer.updateAllFolders(change, home: home.path, environment: fixture.environment())
+        } == "product_service_config_invalid")
+        #expect(try Data(contentsOf: fixture.configFile) == original)
+        #expect(try metadata(fixture.configFile).st_ino == before.st_ino)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: fixture.configFile.path)
+        #expect(settingsErrorCode {
+            try writer.updateAllFolders(change, home: home.path, environment: fixture.environment())
+        } == "product_service_config_unsafe")
+        #expect(try Data(contentsOf: fixture.configFile) == original)
+        #expect(try metadata(fixture.configFile).st_ino == before.st_ino)
+        #expect(try fixture.temporaryConfigEntries().isEmpty)
+    }
+
+    @Test("enabling stacks the root entry on the saved list and disabling removes only that entry")
+    func allFoldersEnableAndDisableKeepTheListBelow() throws {
+        let fixture = try ProductSettingsFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let home = try fixture.project("home"), other = try fixture.project("other")
+        _ = try writeSavedProjects([home.path, other.path], fixture: fixture)
+        let writer = ProductServiceSettingsWriter()
+
+        let enabled = try writer.updateAllFolders(.enable, home: home.path, environment: fixture.environment())
+        #expect(enabled.changed)
+        #expect(enabled.status == "enabled")
+        #expect(enabled.enabledProjects == ["/", home.path, other.path])
+        let enabledInfo = try metadata(fixture.configFile)
+        let enabledAgain = try writer.updateAllFolders(.enable, home: home.path, environment: fixture.environment())
+        #expect(!enabledAgain.changed)
+        #expect(try metadata(fixture.configFile).st_ino == enabledInfo.st_ino)
+
+        let disabled = try writer.updateAllFolders(.disable, home: home.path, environment: fixture.environment())
+        #expect(disabled.changed)
+        #expect(disabled.status == "disabled")
+        #expect(disabled.enabledProjects == [home.path, other.path])
+        #expect(try ProductServiceBootstrap.loadEnabledProjectsIfPresent(applicationSupport: fixture.applicationSupport)
+            == [home.path, other.path])
+        let disabledInfo = try metadata(fixture.configFile)
+        let disabledAgain = try writer.updateAllFolders(.disable, home: home.path, environment: fixture.environment())
+        #expect(!disabledAgain.changed)
+        #expect(try metadata(fixture.configFile).st_ino == disabledInfo.st_ino)
+        #expect(try fixture.temporaryConfigEntries().isEmpty)
+    }
+
+    @Test("enabling keeps an explicitly empty list empty below the root entry, and a missing scope gets the home")
+    func allFoldersEnableOnEmptyAndMissingScopes() throws {
+        let fixture = try ProductSettingsFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let home = try fixture.project("home")
+        _ = try writeSavedProjects([], fixture: fixture)
+        let writer = ProductServiceSettingsWriter()
+        let enabled = try writer.updateAllFolders(.enable, home: home.path, environment: fixture.environment())
+        #expect(enabled.changed)
+        #expect(enabled.enabledProjects == ["/"])
+        let disabled = try writer.updateAllFolders(.disable, home: home.path, environment: fixture.environment())
+        #expect(disabled.changed)
+        #expect(disabled.enabledProjects.isEmpty)
+        // Still an explicit empty scope, not a missing one that could be refilled.
+        #expect(try ProductServiceBootstrap.loadEnabledProjectsIfPresent(applicationSupport: fixture.applicationSupport) == [])
+
+        let missing = try ProductSettingsFixture()
+        defer { try? FileManager.default.removeItem(at: missing.root) }
+        let missingHome = try missing.project("home")
+        let created = try writer.updateAllFolders(.enable, home: missingHome.path, environment: missing.environment())
+        #expect(created.changed)
+        #expect(created.enabledProjects == ["/", missingHome.path])
+        #expect(try metadata(missing.configFile).st_mode & 0o7777 == 0o600)
+    }
+
+    @Test("ordinary folder updates keep rejecting the root and keep a saved root entry")
+    func ordinaryUpdatesNeverWriteOrDropAllFolders() throws {
+        let fixture = try ProductSettingsFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let home = try fixture.project("home"), other = try fixture.project("other")
+        let writer = ProductServiceSettingsWriter()
+        _ = try writer.updateAllFolders(.initializeIfMissing, home: home.path, environment: fixture.environment())
+        let original = try Data(contentsOf: fixture.configFile)
+        #expect(settingsErrorCode {
+            try writer.update(action: .enable, project: "/", environment: fixture.environment())
+        } == "project_settings_project_invalid")
+        #expect(try Data(contentsOf: fixture.configFile) == original)
+
+        let added = try writer.update(action: .enable, project: other.path, environment: fixture.environment())
+        #expect(added.enabledProjects == ["/", home.path, other.path])
+        let removed = try writer.update(action: .disable, project: other.path, environment: fixture.environment())
+        #expect(removed.enabledProjects == ["/", home.path])
+    }
+
+    @Test("enabling all folders on a full list fails with the existing limit and rewrites nothing")
+    func allFoldersRespectsTheProjectLimit() throws {
+        let fixture = try ProductSettingsFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let home = try fixture.project("home")
+        let full = (0..<ProductServiceBootstrap.maximumEnabledProjects).map {
+            String(format: "/private/tmp/blabee-full-scope/%03d", $0)
+        }
+        let original = try writeSavedProjects(full, fixture: fixture)
+        let before = try metadata(fixture.configFile)
+        #expect(settingsErrorCode {
+            try ProductServiceSettingsWriter().updateAllFolders(
+                .enable, home: home.path, environment: fixture.environment()
+            )
+        } == "product_service_config_invalid")
+        #expect(try Data(contentsOf: fixture.configFile) == original)
+        #expect(try metadata(fixture.configFile).st_ino == before.st_ino)
+        #expect(try fixture.temporaryConfigEntries().isEmpty)
+    }
+
+    @Test("a home that would be newly saved must be a real directory, and the root is never a home",
+          arguments: [ProductServiceAllFoldersChange.initializeIfMissing, .enable])
+    func allFoldersValidatesANewHome(change: ProductServiceAllFoldersChange) throws {
+        let fixture = try ProductSettingsFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let home = try fixture.project("home")
+        let symlink = fixture.root.appendingPathComponent("home-link", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: home)
+        for invalid in ["relative", "/", fixture.root.appendingPathComponent("missing").path, symlink.path] {
+            #expect(settingsErrorCode {
+                try ProductServiceSettingsWriter().updateAllFolders(
+                    change, home: invalid, environment: fixture.environment()
+                )
+            } == "project_settings_project_invalid")
+        }
+        #expect(!FileManager.default.fileExists(atPath: fixture.productDirectory.path))
+    }
+
+    @Test("create-only publication of the all-folders default preserves a concurrent noncooperating writer",
+          arguments: [ProductServiceAllFoldersChange.initializeIfMissing, .enable])
+    func allFoldersDoesNotOverwriteConcurrentCreation(change: ProductServiceAllFoldersChange) throws {
+        let fixture = try ProductSettingsFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let home = try fixture.project("home"), custom = try fixture.project("custom")
+        let concurrentData = try JSONSerialization.data(
+            withJSONObject: ["schema_version": "1.0", "enabled_projects": [custom.path]],
+            options: [.prettyPrinted, .sortedKeys]
+        )
+        var concurrentInode: ino_t?
+        let writer = ProductServiceSettingsWriter { point in
+            if point == .beforeRename {
+                try fixture.writeConfigData(concurrentData)
+                concurrentInode = try metadata(fixture.configFile).st_ino
+            }
+        }
+        let result = try writer.updateAllFolders(change, home: home.path, environment: fixture.environment())
+        #expect(!result.changed)
+        #expect(result.enabledProjects == [custom.path])
+        #expect(try Data(contentsOf: fixture.configFile) == concurrentData)
+        #expect(try metadata(fixture.configFile).st_ino == concurrentInode)
+        #expect(try fixture.temporaryConfigEntries().isEmpty)
+    }
+
+    @Test("all-folders writes keep the old file on a failed publication and report uncertain durability")
+    func allFoldersFailureAndDurabilitySeams() throws {
+        let fixture = try ProductSettingsFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let home = try fixture.project("home")
+        let original = try writeSavedProjects([home.path], fixture: fixture)
+        let before = ProductServiceSettingsWriter { point in
+            if point == .beforeRename { throw CoordinatorError("test_before_rename_failure") }
+        }
+        #expect(settingsErrorCode {
+            try before.updateAllFolders(.migrateHomeDefault, home: home.path, environment: fixture.environment())
+        } == "test_before_rename_failure")
+        #expect(try Data(contentsOf: fixture.configFile) == original)
+        #expect(try fixture.temporaryConfigEntries().isEmpty)
+
+        let after = ProductServiceSettingsWriter { point in
+            if point == .afterRenameBeforeDirectorySync { throw CoordinatorError("test_after_rename_failure") }
+        }
+        #expect(settingsErrorCode {
+            try after.updateAllFolders(.migrateHomeDefault, home: home.path, environment: fixture.environment())
+        } == "product_service_config_durability_uncertain")
+        #expect(try ProductServiceBootstrap.loadEnabledProjectsIfPresent(applicationSupport: fixture.applicationSupport)
+            == ["/", home.path])
+        #expect(try fixture.temporaryConfigEntries().isEmpty)
+    }
+
+    @Test("an all-folders change waits behind another settings writer in the same process")
+    func allFoldersSerializesWithOrdinaryUpdates() throws {
+        let fixture = try ProductSettingsFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let home = try fixture.project("home"), other = try fixture.project("other")
+        _ = try writeSavedProjects([home.path], fixture: fixture)
+        let atRename = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let secondAtMutex = DispatchSemaphore(value: 0), secondAtFileLock = DispatchSemaphore(value: 0)
+        let results = ProductSettingsTaskResults(), group = DispatchGroup()
+        let queue = DispatchQueue(label: "com.biadone.blabee.tests.settings-all-folders", attributes: .concurrent)
+        group.enter()
+        queue.async {
+            defer { group.leave() }
+            do {
+                let writer = ProductServiceSettingsWriter { point in
+                    if point == .beforeRename {
+                        atRename.signal()
+                        guard release.wait(timeout: .now() + 5) == .success else {
+                            throw CoordinatorError("test_overlap_timeout")
+                        }
+                    }
+                }
+                _ = try writer.update(action: .enable, project: other.path, environment: fixture.environment())
+            } catch { results.record(error) }
+        }
+        defer { release.signal(); _ = group.wait(timeout: .now() + 5) }
+        guard atRename.wait(timeout: .now() + 5) == .success else { throw CoordinatorError("test_overlap_timeout") }
+        group.enter()
+        queue.async {
+            defer { group.leave() }
+            do {
+                let writer = ProductServiceSettingsWriter(eventObserver: { event in
+                    if event == .beforeProcessMutex { secondAtMutex.signal() }
+                    if event == .beforeFileLock { secondAtFileLock.signal() }
+                })
+                _ = try writer.updateAllFolders(.enable, home: home.path, environment: fixture.environment())
+            } catch { results.record(error) }
+        }
+        guard secondAtMutex.wait(timeout: .now() + 5) == .success else { throw CoordinatorError("test_overlap_timeout") }
+        #expect(secondAtFileLock.wait(timeout: .now() + .milliseconds(50)) == .timedOut)
+        release.signal()
+        guard group.wait(timeout: .now() + 5) == .success else { throw CoordinatorError("test_overlap_timeout") }
+        #expect(secondAtFileLock.wait(timeout: .now()) == .success)
+        #expect(results.errors.isEmpty)
+        // The second writer read the first writer's result instead of an older list.
+        #expect(try ProductServiceBootstrap.loadEnabledProjectsIfPresent(applicationSupport: fixture.applicationSupport)
+            == ["/", home.path, other.path])
     }
 
     @Test("first enable creates exact secure files and deterministic output under a restrictive umask")

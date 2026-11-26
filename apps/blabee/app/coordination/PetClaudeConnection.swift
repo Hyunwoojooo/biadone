@@ -72,18 +72,22 @@ final class PetClaudeConnectionController: ObservableObject {
     private let inspectSetup: @Sendable () async -> ClaudeAutoConnectSetup.Inspection
     private let enableSetup: @Sendable () async -> ClaudeAutoConnectSetup.Inspection
     private let disableSetup: @Sendable () async -> ClaudeAutoConnectSetup.Inspection
+    /// Restores setup whose Blabee block is still in .zshrc and never turns
+    /// setup on. A controller built without it cannot repair.
+    private let repairSetup: (@Sendable () async -> ClaudeAutoConnectSetup.Inspection)?
     private let waitNoticeNanoseconds: UInt64
 
     convenience init(setup: ClaudeAutoConnectSetup = .live()) {
         self.init(inspect: { await setup.inspect() }, enable: { await setup.enable() },
-                  disable: { await setup.disable() })
+                  disable: { await setup.disable() }, repair: { await setup.enable(repairOnly: true) })
     }
 
     init(inspect: @escaping @Sendable () async -> ClaudeAutoConnectSetup.Inspection,
          enable: @escaping @Sendable () async -> ClaudeAutoConnectSetup.Inspection,
          disable: @escaping @Sendable () async -> ClaudeAutoConnectSetup.Inspection,
+         repair: (@Sendable () async -> ClaudeAutoConnectSetup.Inspection)? = nil,
          waitNoticeNanoseconds: UInt64 = 60_000_000_000) {
-        inspectSetup = inspect; enableSetup = enable; disableSetup = disable
+        inspectSetup = inspect; enableSetup = enable; disableSetup = disable; repairSetup = repair
         self.waitNoticeNanoseconds = waitNoticeNanoseconds
     }
 
@@ -96,7 +100,8 @@ final class PetClaudeConnectionController: ObservableObject {
     var detail: String {
         switch phase {
         case .idle:
-            PetL10n.text("Choose a working folder to open a new connected Claude window. Blabee will prepare the settings.", korean: "작업 폴더를 선택하면 연결된 새 Claude 창을 엽니다. 필요한 설정은 Blabee가 준비합니다.")
+            // The window flow only. Terminal auto-connect asks for no folder.
+            PetL10n.text("Choose Open a New Claude Window from the App, then a working folder, to open a connected Claude window there. Blabee will prepare the settings.", korean: "앱에서 새 Claude 창 열기를 누르고 작업 폴더를 선택하면 그 폴더에서 연결된 새 Claude 창을 엽니다. 필요한 설정은 Blabee가 준비합니다.")
         case .configuring:
             PetL10n.text("Checking the Claude installation and terminal auto-connect settings.", korean: "Claude 설치 위치와 터미널 자동 연결 설정을 확인하고 있습니다.")
         case .preparingService:
@@ -133,7 +138,20 @@ final class PetClaudeConnectionController: ObservableObject {
     /// Prepares future ordinary CLI launches without opening a terminal or
     /// changing the readiness of an existing launch attempt. The caller can
     /// offer a direct launch when automatic setup is unavailable.
-    func configureAutomaticConnection() async throws -> ClaudeAutoConnectSetup.Inspection {
+    ///
+    /// `prepareService` runs only when there is setup to save, and before it
+    /// is saved: the shim skips its connection while the service is off. If
+    /// it throws, nothing is written. The whole call is one busy window, so
+    /// no other connection work overlaps the service start or the write.
+    ///
+    /// `repairOnly` is for auto-maintain, which found broken setup and was
+    /// not asked to turn setup on. The write then goes through the repair
+    /// writer, which saves nothing once the Blabee block is gone from .zshrc,
+    /// and the setup read back afterwards is returned as usual.
+    func configureAutomaticConnection(
+        repairOnly: Bool = false,
+        prepareService: @MainActor () async throws -> Void = {}
+    ) async throws -> ClaudeAutoConnectSetup.Inspection {
         try Task.checkCancellation()
         let context = errorDiagnostics?.captureContext()
         guard !isWorking else {
@@ -150,12 +168,23 @@ final class PetClaudeConnectionController: ObservableObject {
         }
         let initial = await inspectSetup()
         try requireActiveSetup(operation)
-        if initial.automaticConnectionReady || !initial.canEnable {
+        // A repair-only call without a repair writer has nothing it may
+        // save: the writer that turns setup on is never used in its place.
+        let write: (@Sendable () async -> ClaudeAutoConnectSetup.Inspection)? = repairOnly ? repairSetup : enableSetup
+        guard let write, !initial.automaticConnectionReady, initial.canEnable else {
             inspection = initial
             record(.claude(initial, stage: .configuration), context: context)
             return initial
         }
-        _ = await enableSetup()
+        do {
+            try await prepareService()
+        } catch {
+            // Nothing was saved. Show what was just read, not an older state.
+            if setupOperationID == operation, !(error is CancellationError) { inspection = initial }
+            throw error
+        }
+        try requireActiveSetup(operation)
+        _ = await write()
         try requireActiveSetup(operation)
         // A writer's response alone is not the current saved configuration:
         // re-read after a possible partial write or concurrent external edit.

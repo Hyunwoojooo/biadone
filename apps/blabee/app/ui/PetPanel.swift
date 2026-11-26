@@ -585,7 +585,10 @@ final class PetPanelController: NSObject, NSWindowDelegate {
             hasStatusMessage: viewModel.hasVisibleStatusMessage,
             isShowingChoicePreview: viewModel.choicePreview != nil,
             isProductAccessBlocked: viewModel.isProductAccessBlocked,
+            // A connection maintenance notice is a card of the same size,
+            // shown in the same place when no delivery notice is.
             hasSelectionDeliveryNotice: viewModel.selectionDeliveryNotice != nil
+                || viewModel.visibleConnectionMaintenanceNotice != nil
         )
     }
 

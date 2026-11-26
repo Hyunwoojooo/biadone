@@ -322,6 +322,11 @@ struct PetFirstRunViewTests {
             .init(name: "delivered", scene: 1, selected: 1, delivered: true, size: .narrow, dark: true),
             .init(name: "finish-tutorial", scene: 2, size: .standard, dark: false),
             .init(name: "sign-in", stage: .signIn, size: .narrow, dark: false),
+            // The shipping build defers the legal documents, so this is the
+            // screen that asks for the connection choice.
+            .init(name: "data-sharing", stage: .terms, deferredDocuments: true, size: .standard, dark: false),
+            .init(name: "data-sharing", stage: .terms, deferredDocuments: true, size: .narrow, dark: true),
+            .init(name: "terms", stage: .terms, size: .standard, dark: false),
         ])
     }
 
@@ -361,7 +366,8 @@ struct PetFirstRunViewTests {
         let userID = "11111111-1111-4111-8111-111111111111"
 
         for fixture in cases {
-            let controller = PetFirstRunController(store: FirstRunRenderStore(), legalDocuments: .placeholder)
+            let controller = PetFirstRunController(store: FirstRunRenderStore(),
+                legalDocuments: fixture.deferredDocuments ? .deferred : .placeholder)
             for _ in 0..<fixture.scene { controller.advanceTutorial() }
             if fixture.stage != .tutorial { controller.skipTutorial() }
             if fixture.stage == .terms || fixture.stage == .setup {
@@ -369,8 +375,8 @@ struct PetFirstRunViewTests {
                 #expect(controller.continueAfterSignIn())
             }
             if fixture.stage == .setup {
-                controller.acceptsTerms = true
-                #expect(controller.acceptTerms())
+                controller.acceptsTerms = !fixture.deferredDocuments
+                #expect(fixture.deferredDocuments ? controller.saveDataSharingPreferences() : controller.acceptTerms())
             }
             #expect(controller.step == fixture.stage)
             var example = PetFirstRunTutorialExampleState()
@@ -457,6 +463,7 @@ private struct FirstRunRenderCase {
     }
     let name: String
     var stage: PetFirstRunStep = .tutorial
+    var deferredDocuments = false
     var scene = 0
     var selected: Int? = nil
     var delivered = false

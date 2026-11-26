@@ -14,6 +14,7 @@ private actor ConnectionSetupFixture {
     private var pauseObservers: [CheckedContinuation<Void, Never>] = []
     private(set) var operations: [String] = []
     private(set) var enableCount = 0
+    private(set) var repairCount = 0
     private(set) var disableCount = 0
     init(canEnable: Bool = true, canLaunch: Bool = true,
          inspection: ClaudeAutoConnectSetup.Inspection? = nil,
@@ -34,6 +35,15 @@ private actor ConnectionSetupFixture {
                            detail: "saved", canLaunch: true)
         inspection = afterEnable ?? saved
         await record("enable")
+        return saved
+    }
+    /// The repair-only writer: it never turns on setup that is off.
+    func repair() async -> ClaudeAutoConnectSetup.Inspection {
+        repairCount += 1
+        let saved = ClaudeAutoConnectSetup.Inspection(isEnabled: true, canEnable: false, canDisable: true,
+                           detail: "saved", canLaunch: true)
+        inspection = afterEnable ?? saved
+        await record("repair")
         return saved
     }
     func disable() -> ClaudeAutoConnectSetup.Inspection {
@@ -144,6 +154,72 @@ struct PetClaudeConnectionTests {
         #expect(await h.setup.operations == ["inspect", "enable", "inspect", "inspect"])
     }
 
+    @Test("Turning on terminal auto-connect prepares the service before its single write and opens nothing")
+    func terminalAutoConnectPreparesServiceFirst() async throws {
+        let h = ConnectionHarness()
+        var prepared = 0
+        let result = try await h.controller.configureAutomaticConnection(prepareService: {
+            prepared += 1
+            // One busy window covers the service and the write, and nothing
+            // has been saved while the service is still being prepared.
+            #expect(h.controller.isWorking && !h.controller.canStart)
+            #expect(await h.setup.operations == ["inspect"])
+        })
+        #expect(prepared == 1)
+        #expect(result.automaticConnectionReady && h.controller.inspection == result)
+        #expect(await h.setup.operations == ["inspect", "enable", "inspect"])
+        #expect(h.launches == 0 && h.preparations == 0)
+        #expect(h.controller.phase == .idle && h.controller.matchedSession == nil && !h.controller.isWorking)
+    }
+
+    @Test("A service that cannot be prepared leaves terminal auto-connect unwritten and is not tried again")
+    func terminalAutoConnectStopsWhenServiceFails() async throws {
+        let h = ConnectionHarness()
+        var prepared = 0
+        do {
+            _ = try await h.controller.configureAutomaticConnection(prepareService: {
+                prepared += 1
+                throw PetClaudeConnectionController.Failure(detail: "service unavailable")
+            })
+            Issue.record("A failed service preparation should be reported")
+        } catch let failure as PetClaudeConnectionController.Failure {
+            #expect(failure.detail == "service unavailable")
+        }
+        #expect(prepared == 1)
+        #expect(await h.setup.enableCount == 0)
+        #expect(await h.setup.operations == ["inspect"])
+        // The state that was just read is shown; it is not a saved setup.
+        #expect(h.controller.inspection?.isEnabled == false && h.controller.inspection?.canEnable == true)
+        #expect(h.controller.phase == .idle && !h.controller.isWorking && h.launches == 0)
+    }
+
+    @Test("Setup that cannot be saved here, or is already saved, never starts the service",
+          arguments: ["unsupported-shell", "manual-review", "ready"])
+    func terminalAutoConnectWithNothingToSave(_ variation: String) async throws {
+        let initial: ClaudeAutoConnectSetup.Inspection
+        switch variation {
+        case "unsupported-shell":
+            initial = .init(isEnabled: false, canEnable: false, canDisable: false, detail: "direct launch available",
+                            canLaunch: true, shellName: "fish", issue: .unsupportedShell)
+        case "manual-review":
+            initial = .init(isEnabled: false, canEnable: false, canDisable: false, detail: "check .zshrc",
+                            canLaunch: true, issue: .manualReview)
+        default:
+            initial = .init(isEnabled: true, canEnable: false, canDisable: true, detail: "saved", canLaunch: true)
+        }
+        let setup = ConnectionSetupFixture(inspection: initial)
+        let controller = PetClaudeConnectionController(inspect: { await setup.inspect() },
+            enable: { await setup.enable() }, disable: { await setup.disable() })
+        let result = try await controller.configureAutomaticConnection(prepareService: {
+            Issue.record("Nothing can be saved, so the service must not be started")
+        })
+        #expect(result == initial && controller.inspection == initial)
+        #expect(await setup.enableCount == 0)
+        #expect(await setup.disableCount == 0)
+        #expect(await setup.operations == ["inspect"])
+        #expect(controller.phase == .idle && !controller.isWorking)
+    }
+
     @Test("Updating enabled legacy automatic settings writes once and confirms the fresh inspection")
     func updateEnabledAutomaticConfiguration() async throws {
         let old = ClaudeAutoConnectSetup.Inspection(isEnabled: true, canEnable: true,
@@ -187,6 +263,59 @@ struct PetClaudeConnectionTests {
         #expect(controller.inspection?.automaticConnectionReady == true)
         #expect(controller.inspection?.needsSetupRefresh == false)
         #expect(controller.phase == .waitingForSession && controller.matchedSession == nil)
+    }
+
+    @Test("A repair-only configuration uses the repair writer, and the button path keeps the one that turns setup on")
+    func repairOnlyConfigurationUsesTheRepairWriter() async throws {
+        let broken = ClaudeAutoConnectSetup.Inspection(isEnabled: false, canEnable: true, canDisable: false,
+            detail: "connection file missing", canLaunch: true, needsShimRepair: true)
+        let setup = ConnectionSetupFixture(inspection: broken)
+        let controller = PetClaudeConnectionController(inspect: { await setup.inspect() },
+            enable: { await setup.enable() }, disable: { await setup.disable() }, repair: { await setup.repair() })
+        let repaired = try await controller.configureAutomaticConnection(repairOnly: true)
+        #expect(repaired.automaticConnectionReady && controller.inspection == repaired)
+        #expect(await setup.operations == ["inspect", "repair", "inspect"])
+        #expect(await setup.repairCount == 1)
+        #expect(await setup.enableCount == 0)
+        #expect(controller.phase == .idle && !controller.isWorking)
+
+        let button = ConnectionSetupFixture(inspection: broken)
+        let buttonController = PetClaudeConnectionController(inspect: { await button.inspect() },
+            enable: { await button.enable() }, disable: { await button.disable() }, repair: { await button.repair() })
+        #expect(try await buttonController.configureAutomaticConnection().automaticConnectionReady)
+        #expect(await button.operations == ["inspect", "enable", "inspect"])
+        #expect(await button.repairCount == 0)
+    }
+
+    @Test("A repair-only configuration returns what is saved afterwards, also when the block was gone by then")
+    func repairOnlyConfigurationRechecksWriterResult() async throws {
+        let broken = ClaudeAutoConnectSetup.Inspection(isEnabled: false, canEnable: true, canDisable: false,
+            detail: "connection file missing", canLaunch: true, needsShimRepair: true)
+        let off = ClaudeAutoConnectSetup.Inspection(isEnabled: false, canEnable: true, canDisable: false,
+            detail: "off", canLaunch: true)
+        let setup = ConnectionSetupFixture(inspection: broken, afterEnable: off)
+        let controller = PetClaudeConnectionController(inspect: { await setup.inspect() },
+            enable: { await setup.enable() }, disable: { await setup.disable() }, repair: { await setup.repair() })
+        let result = try await controller.configureAutomaticConnection(repairOnly: true)
+        #expect(result == off && controller.inspection == off)
+        #expect(await setup.repairCount == 1)
+        #expect(await setup.enableCount == 0)
+    }
+
+    @Test("A controller built without a repair writer saves nothing for a repair-only configuration")
+    func repairOnlyConfigurationWithoutWriter() async throws {
+        let broken = ClaudeAutoConnectSetup.Inspection(isEnabled: false, canEnable: true, canDisable: false,
+            detail: "connection file missing", canLaunch: true, needsShimRepair: true)
+        let setup = ConnectionSetupFixture(inspection: broken)
+        let controller = PetClaudeConnectionController(inspect: { await setup.inspect() },
+            enable: { await setup.enable() }, disable: { await setup.disable() })
+        let result = try await controller.configureAutomaticConnection(repairOnly: true, prepareService: {
+            Issue.record("Nothing can be saved, so the service must not be started")
+        })
+        #expect(result == broken && controller.inspection == broken)
+        #expect(await setup.operations == ["inspect"])
+        #expect(await setup.enableCount == 0)
+        #expect(controller.phase == .idle && !controller.isWorking)
     }
 
     @Test("Automatic setup returns fresh saved state instead of an optimistic write receipt")

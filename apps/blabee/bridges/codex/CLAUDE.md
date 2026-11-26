@@ -63,7 +63,9 @@ Plugin: `plugin/.codex-plugin/plugin.json`, `plugin/.mcp.json`, `plugin/hooks/ho
 - 실패 기록(2026-11-12, schema 2): 실행 파일 자체의 실패(서명·버전·출력)는 수동 재검사까지 유지하고, 환경 실패(공증 조회·시간 초과·실행 불가·도중 종료·결과 불명)는 10분 뒤 풀린다. 풀린 뒤에도 실패한 전달은 다시 보내지 않고 새 선택만 검사받는다. 32칸이 차면 경로가 사라졌거나 정책이 바뀐 기록부터 재사용한다. 공증 온라인 조회는 같은 파일에 대해 서비스 수명 동안 한 번만 한다(`CodexNotarizationCache`).
 - Logger subsystem `com.biadone.blabee`.
 - 승인 요청의 폴더 조건(2026-11-14 사용자 승인): `cwd`가 세션의 활성 프로젝트 안이면 받는다(`permissionPath(_:belongsTo:)`). 세션·turn 바이트 일치와
-  호출 Codex 서명 확인은 승인 권한의 근거이므로 더 풀지 않는다. PermissionRequest 키 목록은 `scripts/codex/register-version.mjs`의 `PERMISSION_REQUEST_KEYS`와 같아야 한다.
+  호출 Codex 서명 확인은 승인 권한의 근거이므로 더 풀지 않는다.
+  범위가 모든 폴더(`enabled_projects`에 `/`, 2026-11-25부터 기본값)이면 프로젝트가 `/` 하나라서 이 조건은 모든 경로에서 참이다.
+  포함 판단은 서비스·Pet·Doctor가 `CoordinatorProjectScope.contains`(`engine/routing/CoordinatorProjectScope.swift`) 하나를 쓴다. 따로 다시 쓰지 않는다. PermissionRequest 키 목록은 `scripts/codex/register-version.mjs`의 `PERMISSION_REQUEST_KEYS`와 같아야 한다.
 - Plugin 0.1.4(hooks.json의 SessionStart 한도 없음, PermissionRequest `matcher: "Bash"`)는 Doctor 고정 계약(`DoctorApplication.validatePluginHooks`, manifest SHA-256)과 함께 바꾼다.
   Hook 정의를 바꾸면 Plugin 버전을 올린다. 같은 버전이면 설치된 Plugin이 갱신되지 않는다.
 - 전달 실행 파일: 세션 Hook이 서명을 확인한 Codex 경로(`CodexSessionRuntimeHints`)를 먼저 시도한다. 없거나 일반 검증에서 거부되면 고정 후보 목록으로 넘어가지만,

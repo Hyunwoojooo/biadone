@@ -590,6 +590,29 @@ func codexPluginSetupPassiveInspectionDoesNotMutate() async throws {
     #expect(fixture.fake.snapshotInvocations().map(\.timeoutMilliseconds) == [5_000, 35_000])
 }
 
+@Test("The Plugin version in the app is read from its own files, without looking for or running Codex")
+func codexPluginSetupReadsBundledVersionWithoutCodex() async throws {
+    let fixture = try CodexPluginSetupFixture()
+    let manager = fixture.manager(resolver: {
+        Issue.record("Reading the bundled Plugin version must not look for a Codex executable")
+        throw CoordinatorError("codex_native_not_installed")
+    }, bundleRevalidator: {
+        Issue.record("Reading the bundled Plugin version is not a setup operation")
+    })
+
+    #expect(await manager.bundledPluginVersion() == "0.1.0")
+    #expect(fixture.fake.snapshotInvocations().isEmpty)
+    // Not an inspection either: the checked state is left as it was.
+    #expect(await manager.state == .unchecked)
+
+    // Outside /Applications the product reads no Plugin at all, as an inspection would not.
+    #expect(await fixture.manager(requireStandardApplicationRoot: true).bundledPluginVersion() == nil)
+    // Files that cannot be read as the app's Plugin give no version.
+    try Data("{".utf8).write(to: fixture.pluginRoot.appendingPathComponent(".codex-plugin/plugin.json"))
+    #expect(await manager.bundledPluginVersion() == nil)
+    #expect(fixture.fake.snapshotInvocations().isEmpty)
+}
+
 @Test("Connect uses only exact official Codex Plugin argv and verifies post-state", .petLanguage(.korean))
 func codexPluginSetupConnectsWithExactArguments() async throws {
     let fixture = try CodexPluginSetupFixture()

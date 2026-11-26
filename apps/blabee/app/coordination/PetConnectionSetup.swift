@@ -194,6 +194,9 @@ final class PetConnectionSetupController: ObservableObject {
     private let inspect: @MainActor () async throws -> PetConnectionSetupInspection
     private let prepare: @MainActor () async throws -> Void
     private let configure: @MainActor (PetConnectionSetupProvider) async throws -> Void
+    /// Told when the card's own Connect button starts a connection. Retry,
+    /// Recheck and Connect, and refreshes never reach it.
+    private let connectButtonPressed: (@MainActor () -> Void)?
     private var hasExplicitSelection: Bool
     private var failures: [PetConnectionSetupProvider: String] = [:]
     // Common preparation/inspection errors must survive ordinary health polls.
@@ -208,7 +211,8 @@ final class PetConnectionSetupController: ObservableObject {
         store: (any PetConnectionSetupSelectionStoring)? = nil,
         inspect: @escaping @MainActor () async throws -> PetConnectionSetupInspection,
         prepare: @escaping @MainActor () async throws -> Void,
-        configure: @escaping @MainActor (PetConnectionSetupProvider) async throws -> Void
+        configure: @escaping @MainActor (PetConnectionSetupProvider) async throws -> Void,
+        connectButtonPressed: (@MainActor () -> Void)? = nil
     ) {
         let store = store ?? PetConnectionSetupMemorySelectionStore()
         let saved = store.load()
@@ -218,6 +222,7 @@ final class PetConnectionSetupController: ObservableObject {
         self.inspect = inspect
         self.prepare = prepare
         self.configure = configure
+        self.connectButtonPressed = connectButtonPressed
     }
 
     deinit { operationTask?.cancel() }
@@ -266,11 +271,26 @@ final class PetConnectionSetupController: ObservableObject {
         summarize()
     }
 
-    func connect(while contextIsCurrent: @escaping @MainActor () -> Bool = { true }) async {
+    /// `asConnectButton` marks a press of the card's own Connect button, the
+    /// one the auto-maintain note sits under. Every other caller (retry,
+    /// continue after install, Recheck and Connect) leaves it false.
+    func connect(asConnectButton: Bool = false,
+                 while contextIsCurrent: @escaping @MainActor () -> Bool = { true }) async {
         guard canConnect else { return }
         hasExplicitSelection = true
         store.save(selectedProviders)
+        if asConnectButton { connectButtonPressed?() }
         await run(applySettings: true, contextIsCurrent: contextIsCurrent)
+    }
+
+    /// The Connect button's work without the button, for a user who agreed
+    /// to it before this card was shown. With no selection saved yet, the
+    /// tools the check finds become the saved selection; a selection the
+    /// user made, an empty one included, is used as it is. The caller waits
+    /// for other work first: this never starts a second operation.
+    func connectAutomatically() async {
+        guard !isWorking else { return }
+        await run(applySettings: true, adoptsSuggestedSelection: true)
     }
 
     func cancel() {
@@ -284,7 +304,8 @@ final class PetConnectionSetupController: ObservableObject {
         // atomic settings write may still be completing and must not overlap.
     }
 
-    private func run(applySettings: Bool, contextIsCurrent: (@MainActor () -> Bool)? = nil) async {
+    private func run(applySettings: Bool, contextIsCurrent: (@MainActor () -> Bool)? = nil,
+                     adoptsSuggestedSelection: Bool = false) async {
         guard !isWorking else { return }
         let operation = UUID()
         operationID = operation
@@ -296,7 +317,10 @@ final class PetConnectionSetupController: ObservableObject {
         phase = .checking
         detailMessage = PetLocalizedMessage("Checking your environment.", korean: "사용 환경을 확인하고 있어요.")
         if applySettings { failures.removeAll() }
-        let task = Task { await perform(operation: operation, applySettings: applySettings) }
+        let task = Task {
+            await perform(operation: operation, applySettings: applySettings,
+                          adoptsSuggestedSelection: adoptsSuggestedSelection)
+        }
         operationTask = task
         await withTaskCancellationHandler {
             await task.value
@@ -310,13 +334,19 @@ final class PetConnectionSetupController: ObservableObject {
         isWorking = false
     }
 
-    private func perform(operation: UUID, applySettings: Bool) async {
+    private func perform(operation: UUID, applySettings: Bool, adoptsSuggestedSelection: Bool) async {
         do {
             guard try await refreshInspection(operation: operation) else { return }
             guard applySettings, !selectedProviders.isEmpty else { summarize(); return }
             // A known failed service needs its explicit recovery path. Do not
             // rewrite projects or tool settings while that failure is unresolved.
             guard serviceIssue == nil else { summarize(); return }
+            // From here on the found tools are connected, so they are saved
+            // as the selection, exactly as the Connect button saves it.
+            if adoptsSuggestedSelection, !hasExplicitSelection {
+                hasExplicitSelection = true
+                store.save(selectedProviders)
+            }
             let selected = PetConnectionSetupProvider.allCases.filter(selectedProviders.contains)
             let canPrepare = selected.contains { [.available, .configured].contains(state(for: $0).status) }
             let hasPendingConfiguration = selected.contains { state(for: $0).status == .available }

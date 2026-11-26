@@ -1,14 +1,17 @@
 import AppKit
+import CoordinatorSwift
 import SwiftUI
 
 /// Missing scope, an intentionally empty scope, and an unreadable scope have
 /// different meanings. Presentation never fills in or expands saved folders.
+/// All folders is a saved "/" entry; folders saved below it stay as they are.
 enum PetCodexWorkingFolderScope: Equatable, Sendable {
-    case unverified, homeDefault, empty, configured
+    case unverified, connectDefault, empty, configured, allFolders
 
     init(paths: [String], areAuthoritative: Bool, scopeExists: Bool) {
         if !areAuthoritative { self = .unverified }
-        else if !scopeExists { self = .homeDefault }
+        else if !scopeExists { self = .connectDefault }
+        else if CoordinatorProjectScope.isAllFolders(paths) { self = .allFolders }
         else { self = paths.isEmpty ? .empty : .configured }
     }
 
@@ -16,8 +19,10 @@ enum PetCodexWorkingFolderScope: Equatable, Sendable {
         switch self {
         case .unverified:
             PetL10n.text("Working folder settings have not been verified.", korean: "작업 폴더 설정을 아직 확인하지 못했어요.")
-        case .homeDefault:
-            PetL10n.text("Connect will use your home folder and its subfolders.", korean: "연결하면 홈 폴더와 그 하위 폴더에서 사용할 수 있어요.")
+        case .connectDefault:
+            PetL10n.text("Connect will use Codex in all folders.", korean: "연결하면 모든 폴더에서 사용합니다.")
+        case .allFolders:
+            PetL10n.text("Codex is used in all folders.", korean: "모든 폴더에서 사용합니다.")
         case .empty:
             PetL10n.text("No working folders are selected.", korean: "선택한 작업 폴더가 없어요.")
         case .configured:
@@ -25,15 +30,48 @@ enum PetCodexWorkingFolderScope: Equatable, Sendable {
         }
     }
 
+    /// Asking for a working folder belongs only to a list the user chose or emptied.
     var advancedHint: String {
-        self == .empty
-            ? PetL10n.text("Add a working folder in Advanced Settings to connect Codex.", korean: "Codex를 연결하려면 고급 설정에서 작업 폴더를 추가하세요.")
-            : PetL10n.text("You can change working folders in Advanced Settings.", korean: "작업 폴더는 고급 설정에서 변경할 수 있어요.")
+        switch self {
+        case .empty:
+            PetL10n.text("Add a working folder in Advanced Settings to connect Codex.", korean: "Codex를 연결하려면 고급 설정에서 작업 폴더를 추가하세요.")
+        case .connectDefault:
+            PetL10n.text("You can change this in Advanced Settings.", korean: "범위는 고급 설정에서 바꿀 수 있어요.")
+        case .allFolders:
+            PetL10n.text("You can change this in Settings → Projects.", korean: "범위는 설정의 프로젝트 탭에서 바꿀 수 있어요.")
+        case .unverified, .configured:
+            PetL10n.text("You can change working folders in Advanced Settings.", korean: "작업 폴더는 고급 설정에서 변경할 수 있어요.")
+        }
+    }
+}
+
+/// "/" is how all folders is saved and how its one project is reported.
+/// People see it by name, never as a path.
+enum PetProjectScopeText {
+    static var allFolders: String { PetL10n.text("All folders", korean: "모든 폴더") }
+
+    static func display(path: String) -> String {
+        path == CoordinatorProjectScope.allFoldersPath ? allFolders : path
+    }
+
+    /// The path line of a decision card. It shows the conversation's project,
+    /// which is all folders rather than the folder the conversation is in.
+    static func pathLine(_ path: String) -> String {
+        let shown = display(path: path)
+        return PetL10n.text("Path  \(shown)", korean: "경로  \(shown)")
+    }
+
+    static func hookReviewGuidance(allFolders: Bool) -> String {
+        allFolders
+            ? PetL10n.text("Open a new Codex conversation and enter /hooks to review Blabee. Return here for an automatic check.", korean: "새 Codex 대화에서 /hooks로 Blabee를 검토하세요. 돌아오면 승인 여부를 자동 확인합니다.")
+            : PetL10n.text("Open a new Codex conversation in your working folder and enter /hooks to review Blabee. Return here for an automatic check.", korean: "작업 폴더의 새 Codex 대화에서 /hooks로 Blabee를 검토하세요. 돌아오면 승인 여부를 자동 확인합니다.")
     }
 }
 
 /// Shared by first run and settings. Configuration and live session evidence
-/// stay separate, and only an explicit button starts a setup mutation.
+/// stay separate, and a button starts every setup mutation with one
+/// exception: when the card appears in first run and the user agreed to an
+/// automatic connection on the step before, the view model starts it once.
 @MainActor
 struct PetConnectionSetupView: View {
     @ObservedObject private var localization = PetLocalization.shared
@@ -143,7 +181,7 @@ struct PetConnectionSetupView: View {
         case .installTools:
             PetL10n.text("Install \(toolNeedingInstallation?.title ?? "the tool") and sign in using the official guide. Return here to continue setup.", korean: "공식 안내에 따라 \(toolNeedingInstallation?.title ?? "도구")를 설치하고 로그인하세요. 돌아오면 연결을 이어갈 수 있어요.")
         case .hookReview:
-            PetL10n.text("Open a new Codex conversation in your working folder and enter /hooks to review Blabee. Return here for an automatic check.", korean: "작업 폴더의 새 Codex 대화에서 /hooks로 Blabee를 검토하세요. 돌아오면 승인 여부를 자동 확인합니다.")
+            PetProjectScopeText.hookReviewGuidance(allFolders: viewModel.configuredScopeIsAllFolders)
         case .reviewRequirements:
             PetL10n.text("Review the details below and complete the required step, then check again. You can also connect that tool later.", korean: "아래 안내에 따라 필요한 항목을 완료한 뒤 다시 확인하세요. 해당 도구를 나중에 연결할 수도 있어요.")
         case .retry:
@@ -213,6 +251,23 @@ struct PetConnectionSetupView: View {
         guidanceStep != .ready && (!requiresStorageRecovery || requiresLegacyServiceReview)
     }
 
+    /// The card's own Connect button, in the steps where pressing it starts
+    /// a connection. Retry and the recovery actions are not it, and with no
+    /// tool chosen yet the button starts nothing.
+    var primaryActionIsConnectButton: Bool {
+        switch guidanceStep {
+        case .checkSettings, .connect, .connectAvailable: true
+        default: false
+        }
+    }
+
+    /// Shown under Connect only while the auto-maintain choice is open:
+    /// pressing Connect then is what turns auto-maintain on.
+    var showsAutoMaintainConnectNote: Bool {
+        showsPrimaryAction && primaryActionIsConnectButton
+            && viewModel.connectionAutoMaintainConsent == .undecided
+    }
+
     var summaryDetail: String {
         viewModel.needsAppOwnedServiceRestartAfterLegacyCleanup
             ? viewModel.appOwnedServiceDetail : controller.detail
@@ -275,7 +330,7 @@ struct PetConnectionSetupView: View {
         .petInsetSurface()
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("connection-setup")
-        .task { await viewModel.refreshConnectionSetup() }
+        .task { await viewModel.connectionSetupCardAppeared() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             startSetupAction { await viewModel.refreshConnectionSetupAfterReturningToApp() }
         }
@@ -290,14 +345,23 @@ struct PetConnectionSetupView: View {
 
     @ViewBuilder
     private var connectionActions: some View {
-        Button {
-            startSetupAction { await performPrimaryAction() }
-        } label: {
-            Text(primaryActionTitle).frame(maxWidth: .infinity)
+        // The note belongs to the button, so it sits close under it.
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                startSetupAction { await performPrimaryAction() }
+            } label: {
+                Text(primaryActionTitle).frame(maxWidth: .infinity)
+            }
+            .buttonStyle(PetOnboardingActionButtonStyle(emphasized: primaryActionIsEmphasized))
+            .disabled(!primaryActionEnabled)
+            .accessibilityIdentifier("connection-setup-connect")
+            if showsAutoMaintainConnectNote {
+                Text(PetConnectionAutoMaintainText.connectNote)
+                    .font(.blabee(.caption)).foregroundStyle(secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("connection-setup-auto-maintain-note")
+            }
         }
-        .buttonStyle(PetOnboardingActionButtonStyle(emphasized: primaryActionIsEmphasized))
-        .disabled(!primaryActionEnabled)
-        .accessibilityIdentifier("connection-setup-connect")
         if busy {
             HStack(spacing: 10) {
                 ProgressView().controlSize(.small)
@@ -367,7 +431,9 @@ struct PetConnectionSetupView: View {
         case .hookReview: await viewModel.refreshConnectionSetupAfterReturningToApp()
         case .reviewRequirements, .ready: await viewModel.refreshConnectionSetup()
         case .working, .chooseTools: break
-        case .retry, .checkSettings, .connect, .connectAvailable: await viewModel.connectSelectedProviders()
+        case .retry: await viewModel.connectSelectedProviders()
+        case .checkSettings, .connect, .connectAvailable:
+            await viewModel.connectSelectedProviders(asConnectButton: true)
         }
     }
 
@@ -509,14 +575,21 @@ struct PetConnectionSetupView: View {
                         .help(path).textSelection(.enabled)
                 }
             }
-            Button(PetL10n.text("Add Working Folder", korean: "작업 폴더 추가")) {
-                Task {
-                    await viewModel.chooseAndEnableProject()
-                    await viewModel.refreshConnectionSetup()
+            // With all folders on there is nothing to add here; the switch
+            // and the folders kept below it are in Settings → Projects.
+            if workingFolderScope == .allFolders {
+                Text(workingFolderScope.advancedHint)
+                    .font(.blabee(.caption)).foregroundStyle(secondary)
+            } else {
+                Button(PetL10n.text("Add Working Folder", korean: "작업 폴더 추가")) {
+                    Task {
+                        await viewModel.chooseAndEnableProject()
+                        await viewModel.refreshConnectionSetup()
+                    }
                 }
+                .disabled(busy || !viewModel.canEditProjectFolders)
+                .accessibilityIdentifier("connection-setup-add-project")
             }
-            .disabled(busy || !viewModel.canMutateOnboardingProjects)
-            .accessibilityIdentifier("connection-setup-add-project")
         }
         .fixedSize(horizontal: false, vertical: true)
         .accessibilityIdentifier("connection-setup-project-scope")

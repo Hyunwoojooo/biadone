@@ -232,6 +232,56 @@ struct PetConnectionReadinessTests {
         #expect(sibling.status == .needsRestart)
     }
 
+    @Test("All folders saved above other folders matches a service that applies only the root")
+    func allFoldersMatchesItsEffectiveScope() {
+        let model = readiness(configuredProjectPaths: ["/", gannet, platy], activeProjectPaths: ["/"])
+        #expect(model.status == .awaitingVerification)
+        #expect(model.nextStep == .verifyInCodex)
+        #expect(model.checks[2].state == .confirmed)
+        #expect(model.checks[2].detail.contains("모든 폴더"))
+        #expect(!model.checks[2].detail.contains("등록한 폴더와 하위 폴더에서만"))
+        // The default flow never tells people to register or add a folder.
+        #expect(!model.checks[3].detail.contains("등록한 프로젝트"))
+        #expect(!model.detail.contains("등록한 프로젝트"))
+        #expect(model.detail.contains("/hooks"))
+    }
+
+    @Test("All folders needs a restart until the service applies it, and so does turning it off")
+    func allFoldersNeedsRestartUntilApplied() {
+        let saved = readiness(configuredProjectPaths: ["/", gannet], activeProjectPaths: [gannet])
+        #expect(saved.status == .needsRestart)
+        #expect(saved.nextStep == .restartService)
+        #expect(saved.checks[2].state == .attention)
+        #expect(saved.checks[2].detail.contains("모든 폴더"))
+        let turnedOff = readiness(configuredProjectPaths: [gannet], activeProjectPaths: ["/"])
+        #expect(turnedOff.status == .needsRestart)
+        #expect(turnedOff.checks[2].state == .attention)
+    }
+
+    @Test("A card received under all folders is described as all folders, never as a root project")
+    func allFoldersCardReception() {
+        let model = readiness(
+            configuredProjectPaths: ["/", gannet], activeProjectPaths: ["/"], receivedCardProjectPaths: ["/"]
+        )
+        #expect(model.status == .receiving)
+        #expect(model.detail.contains("모든 폴더"))
+        #expect(model.detail.contains("선택 카드 수신을 확인했습니다"))
+        #expect(!model.detail.contains("/ 프로젝트"))
+        #expect(!model.detail.contains("다른 프로젝트"))
+        #expect(model.detail.contains("Codex 반환은 자동 판정하지 않습니다"))
+        #expect(model.checks[3].state == .confirmed)
+        #expect(model.checks[3].detail.contains("모든 폴더"))
+        #expect(!model.checks[3].detail.contains("/ 프로젝트"))
+    }
+
+    @Test("All folders that has not been compared with a service stays pending, without a folder count")
+    func allFoldersBeforeComparison() {
+        let model = readiness(serviceConnected: false, configuredProjectPaths: ["/", gannet])
+        #expect(model.checks[2].state == .pending)
+        #expect(model.checks[2].detail.contains("모든 폴더"))
+        #expect(!model.checks[2].detail.contains("2개"))
+    }
+
     @Test("Installed Plugin or a received card cannot hide missing Hook trust")
     func independentHookEvidence() {
         for state: PetHookReadinessState in [.unchecked, .reviewRequired, .unavailable(code: "offline")] {

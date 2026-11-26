@@ -406,6 +406,7 @@ private final class OperationalTimingProbe: @unchecked Sendable {
 }
 
 private func operationalFixture(
+    enabledProjectPaths: [String] = [],
     dispatchMode: OperationalNextTurnDispatchRecorder.Mode = .succeed,
     closedHistoryCount: Int = 0,
     suggestionMode: BlabeeSuggestionMode = .actionOnly,
@@ -443,6 +444,7 @@ private func operationalFixture(
     )
     let app = CoordinatorOperationalApplication(
         routing: routing,
+        enabledProjectPaths: enabledProjectPaths,
         suggestionMode: suggestionMode,
         secretCorpus: secretCorpus,
         idGenerator: ids.next,
@@ -2027,6 +2029,105 @@ func operationalDisabledPromptDoesNotLateRegister() async throws {
     #expect(attached["enabled"] as? Bool == true)
     let identifiers = try #require(attached["identifiers"] as? [String: Any])
     #expect(identifiers["project_id"] as? String == "project_operational_enabled_after_disabled")
+}
+
+private func operationalScopePrompt(
+    _ fixture: OperationalFixture,
+    sessionID: String,
+    turn: String,
+    cwd: String
+) async throws -> [String: Any] {
+    try operationalObject(
+        await fixture.app.handle(type: "user_prompt_submit", payload: operationalData([
+            "session_id": sessionID,
+            "turn_id": "turn_operational_scope_\(turn)",
+            "cwd": cwd,
+            "prompt": "Continue the scope test in \(turn)",
+            "hook_event_name": "UserPromptSubmit",
+        ]))
+    )
+}
+
+// "/" stored beside other folders means all folders. Two projects would send
+// a conversation that moves between folders to `session_project_conflict`.
+@Test("Operational all-folders scope keeps one project while a session moves between folders")
+func operationalAllFoldersScopeUsesOneProject() async throws {
+    let fixture = try operationalFixture(enabledProjectPaths: ["/", "/Users/x"])
+    let status = try operationalObject(
+        await fixture.app.doctorStatus(payload: operationalData([:]))
+    )
+    let projects = try #require(status["projects"] as? [[String: Any]])
+    #expect(projects.count == 1)
+    #expect(projects.first?["cwd"] as? String == "/")
+    #expect(projects.first?["enabled"] as? Bool == true)
+
+    let sessionID = "session_operational_all_folders"
+    let started = try operationalObject(
+        await fixture.app.handle(type: "session_start", payload: operationalData([
+            "session_id": sessionID,
+            "cwd": "/Users/x/a",
+            "hook_event_name": "SessionStart",
+        ]))
+    )
+    #expect(started["enabled"] as? Bool == true)
+
+    let inside = try await operationalScopePrompt(
+        fixture, sessionID: sessionID, turn: "inside", cwd: "/Users/x/a"
+    )
+    #expect(inside["enabled"] as? Bool == true)
+    let insideIdentifiers = try #require(inside["identifiers"] as? [String: Any])
+    let projectID = try #require(insideIdentifiers["project_id"] as? String)
+
+    // Outside the listed folder, then back: the same session and project.
+    for (turn, cwd) in [("outside", "/private/tmp/b"), ("back", "/Users/x/a")] {
+        let moved = try await operationalScopePrompt(
+            fixture, sessionID: sessionID, turn: turn, cwd: cwd
+        )
+        #expect(moved["enabled"] as? Bool == true)
+        let identifiers = try #require(moved["identifiers"] as? [String: Any])
+        #expect(identifiers["project_id"] as? String == projectID)
+        #expect(identifiers["session_id"] as? String == sessionID)
+    }
+
+    let snapshot = try operationalObject(
+        await fixture.app.handle(type: "get_state", payload: operationalData([:]))
+    )
+    let snapshotProjects = try #require(snapshot["projects"] as? [[String: Any]])
+    #expect(snapshotProjects.count == 1)
+    #expect(snapshotProjects.first?["cwd"] as? String == "/")
+    #expect(snapshotProjects.first?["project_id"] as? String == projectID)
+}
+
+@Test("Operational listed-folder scope still leaves other folders disabled")
+func operationalListedFolderScopeExcludesOtherFolders() async throws {
+    let fixture = try operationalFixture(enabledProjectPaths: ["/Users/x"])
+    let status = try operationalObject(
+        await fixture.app.doctorStatus(payload: operationalData([:]))
+    )
+    let projects = try #require(status["projects"] as? [[String: Any]])
+    #expect(projects.map { $0["cwd"] as? String } == ["/Users/x"])
+
+    let sessionID = "session_operational_listed_folder"
+    for cwd in ["/private/tmp/b", "/Users/xy", "/"] {
+        let started = try operationalObject(
+            await fixture.app.handle(type: "session_start", payload: operationalData([
+                "session_id": sessionID,
+                "cwd": cwd,
+                "hook_event_name": "SessionStart",
+            ]))
+        )
+        #expect(started["enabled"] as? Bool == false)
+        let prompt = try await operationalScopePrompt(
+            fixture, sessionID: sessionID, turn: "outside", cwd: cwd
+        )
+        #expect(prompt["enabled"] as? Bool == false)
+        #expect(prompt["identifiers"] == nil)
+    }
+
+    let inside = try await operationalScopePrompt(
+        fixture, sessionID: sessionID, turn: "inside", cwd: "/Users/x/a"
+    )
+    #expect(inside["enabled"] as? Bool == true)
 }
 
 @Test("Operational doctor status is an exact read-only projection")

@@ -50,6 +50,15 @@ private struct ClaudeShellFixture: Sendable {
     func backups() throws -> [URL] {
         try FileManager.default.contentsOfDirectory(at: directory.appendingPathComponent("backups"), includingPropertiesForKeys: nil)
     }
+    /// A missing backups folder means that no backup was ever written.
+    func backupCount() throws -> Int {
+        FileManager.default.fileExists(atPath: directory.appendingPathComponent("backups").path) ? try backups().count : 0
+    }
+    /// Files a startup replacement stages next to .zshrc before swapping it in.
+    func stagedStartupFiles() throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: startup.deletingLastPathComponent().path)
+            .filter { $0.hasPrefix(".blabee-claude-") }
+    }
     func writeOrphanedBlock(suffix: String = "", legacy: Bool = false) throws -> Data {
         var bytes = original ?? Data()
         let bin = shim.deletingLastPathComponent().path
@@ -157,6 +166,7 @@ struct ClaudeAutoConnectSetupTests {
             let result = await manager.inspect()
             #expect(!result.isEnabled && result.canEnable && !result.canDisable && result.canLaunch)
             #expect(!result.automaticConnectionReady && result.issue == nil)
+            #expect(result.needsShimRepair)
         }
         let after = try FileManager.default.attributesOfItem(atPath: fixture.startup.path)
         #expect(try Data(contentsOf: fixture.startup) == bytes)
@@ -174,11 +184,20 @@ struct ClaudeAutoConnectSetupTests {
         defer { fixture.remove() }
         let suffix = originallyMissing ? "" : "alias mine='printf own'\n"
         let bytes = try fixture.writeOrphanedBlock(suffix: suffix)
+        let before = try FileManager.default.attributesOfItem(atPath: fixture.startup.path)
         let manager = fixture.manager()
         let restored = await manager.enable()
         #expect(restored.isEnabled && restored.canDisable && restored.automaticConnectionReady)
+        #expect(!restored.needsShimRepair)
+        // The block is already in the current format, so only the shim is
+        // written: the startup file keeps its inode and time, and with nothing
+        // replaced there is nothing to back up.
+        let after = try FileManager.default.attributesOfItem(atPath: fixture.startup.path)
         #expect(try Data(contentsOf: fixture.startup) == bytes)
-        #expect(try fixture.backups().count == 1)
+        #expect(before[.systemFileNumber] as? NSNumber == after[.systemFileNumber] as? NSNumber)
+        #expect(before[.modificationDate] as? Date == after[.modificationDate] as? Date)
+        #expect(try fixture.backupCount() == 0)
+        #expect(try fixture.stagedStartupFiles().isEmpty)
         let shim = try Data(contentsOf: fixture.shim)
         let inode = try FileManager.default.attributesOfItem(atPath: fixture.shim.path)[.systemFileNumber] as? NSNumber
         #expect((await manager.enable()).automaticConnectionReady)
@@ -186,7 +205,7 @@ struct ClaudeAutoConnectSetupTests {
         #expect(try Data(contentsOf: fixture.startup) == bytes)
         #expect(try Data(contentsOf: fixture.shim) == shim)
         #expect(try FileManager.default.attributesOfItem(atPath: fixture.shim.path)[.systemFileNumber] as? NSNumber == inode)
-        #expect(try fixture.backups().count == 1)
+        #expect(try fixture.backupCount() == 0)
         #expect((await manager.disable()).canEnable)
         var expected = fixture.original ?? Data()
         expected.append(Data(suffix.utf8))
@@ -194,6 +213,229 @@ struct ClaudeAutoConnectSetupTests {
         // already-present startup file even when removing its block leaves it empty.
         #expect(try Data(contentsOf: fixture.startup) == expected)
         #expect(!FileManager.default.fileExists(atPath: fixture.shim.path))
+        // Turning it off does replace the startup file, and backs it up first.
+        #expect(try fixture.backupCount() == 1)
+    }
+
+    @Test("A missing shim under an exact block is told apart from setup that was never saved or was turned off")
+    func shimRepairIsNotDisabled() async throws {
+        let fixture = try ClaudeShellFixture()
+        defer { fixture.remove() }
+        let manager = fixture.manager()
+        // Neither block nor shim: never set up.
+        let untouched = await manager.inspect()
+        #expect(!untouched.isEnabled && untouched.canEnable && !untouched.needsShimRepair)
+        let enabled = await manager.enable()
+        #expect(enabled.automaticConnectionReady && !enabled.needsShimRepair)
+        #expect(!(await manager.inspect()).needsShimRepair)
+        let saved = try Data(contentsOf: fixture.startup)
+        // The whole shell folder disappears while the block stays in .zshrc.
+        try FileManager.default.removeItem(at: fixture.directory.deletingLastPathComponent())
+        let broken = await manager.inspect()
+        #expect(!broken.isEnabled && broken.canEnable && !broken.canDisable && broken.canLaunch)
+        #expect(broken.needsShimRepair && !broken.automaticConnectionReady && broken.issue == nil)
+        #expect(broken.detail.contains("연결 파일이 없어서") && broken.detail.contains("터미널 자동 연결 켜기"))
+        #expect(untouched.detail == "터미널 자동 연결 켜기를 누르면 새 zsh 터미널에서 평소 claude 명령으로 Blabee에 연결되도록 설정합니다.")
+        #expect(!FileManager.default.fileExists(atPath: fixture.directory.path))
+        // The same broken files under a shell that cannot be set up, or with no
+        // usable Claude: still reported, but there is nothing to enable.
+        let otherShell = await fixture.manager(environment: ["SHELL": "/bin/bash"]).inspect()
+        #expect(otherShell.needsShimRepair && !otherShell.canEnable && otherShell.issue == .unsupportedShell)
+        let noClaude = await fixture.manager(claudeCandidates: { [] }).inspect()
+        #expect(noClaude.needsShimRepair && !noClaude.canEnable && noClaude.issue == .executableUnavailable)
+        #expect(!(await fixture.manager(environment: ["SHELL": "/bin/bash"]).enable()).isEnabled)
+        #expect(!FileManager.default.fileExists(atPath: fixture.directory.path))
+        let repaired = await manager.enable()
+        #expect(repaired.automaticConnectionReady && !repaired.needsShimRepair)
+        #expect(try Data(contentsOf: fixture.startup) == saved)
+        // Turned off by the user: block and shim are both gone.
+        let disabled = await manager.disable()
+        #expect(!disabled.isEnabled && disabled.canEnable && !disabled.needsShimRepair)
+        #expect(!(await manager.inspect()).needsShimRepair)
+        #expect(try Data(contentsOf: fixture.startup) == fixture.original)
+    }
+
+    @Test("A shim left without its block needs a manual check and is never reported as a shim repair")
+    func shimWithoutBlockNeedsManualReview() async throws {
+        let fixture = try ClaudeShellFixture()
+        defer { fixture.remove() }
+        let manager = fixture.manager()
+        #expect((await manager.enable()).automaticConnectionReady)
+        let shim = try Data(contentsOf: fixture.shim)
+        try #require(fixture.original).write(to: fixture.startup)
+        let before = try FileManager.default.attributesOfItem(atPath: fixture.startup.path)
+        for result in [await manager.inspect(), await manager.enable()] {
+            #expect(!result.isEnabled && !result.canEnable && !result.canDisable && result.canLaunch)
+            #expect(result.issue == .manualReview && !result.needsShimRepair)
+        }
+        let after = try FileManager.default.attributesOfItem(atPath: fixture.startup.path)
+        #expect(try Data(contentsOf: fixture.startup) == fixture.original)
+        #expect(before[.systemFileNumber] as? NSNumber == after[.systemFileNumber] as? NSNumber)
+        #expect(before[.modificationDate] as? Date == after[.modificationDate] as? Date)
+        #expect(try Data(contentsOf: fixture.shim) == shim)
+        #expect(try fixture.backupCount() == 1)
+    }
+
+    @Test("A repair-only enable never turns on setup that has no Blabee block", arguments: [true, false])
+    func repairOnlyLeavesSetupThatIsOff(_ startupExists: Bool) async throws {
+        let fixture = try ClaudeShellFixture(startupBytes: startupExists ? Data("# User settings\n".utf8) : nil)
+        defer { fixture.remove() }
+        let before = try? FileManager.default.attributesOfItem(atPath: fixture.startup.path)
+        let manager = fixture.manager()
+        let off = await manager.inspect()
+        let result = await manager.enable(repairOnly: true)
+        // What an inspection reports for setup that is off: it can be turned
+        // on, and this call did not turn it on.
+        #expect(result == off)
+        #expect(!result.isEnabled && result.canEnable && !result.needsShimRepair && result.issue == nil)
+        #expect(FileManager.default.fileExists(atPath: fixture.startup.path) == startupExists)
+        if startupExists {
+            let after = try FileManager.default.attributesOfItem(atPath: fixture.startup.path)
+            #expect(try Data(contentsOf: fixture.startup) == fixture.original)
+            #expect(before?[.systemFileNumber] as? NSNumber == after[.systemFileNumber] as? NSNumber)
+            #expect(before?[.modificationDate] as? Date == after[.modificationDate] as? Date)
+        }
+        // No connection file, and not even the folders that would hold it,
+        // its lock or a backup.
+        #expect(!FileManager.default.fileExists(atPath: fixture.shim.path))
+        #expect(!FileManager.default.fileExists(atPath: fixture.home.appendingPathComponent("Library").path))
+        #expect(try fixture.stagedStartupFiles().isEmpty)
+        // The button's own enable is unchanged: it turns setup on.
+        #expect((await manager.enable()).automaticConnectionReady)
+        #expect(FileManager.default.fileExists(atPath: fixture.shim.path))
+    }
+
+    @Test("A block removed between the check and a repair-only enable is not written back", arguments: [
+        "before-the-call", "before-the-call-folder-exists", "while-waiting-for-the-lock",
+    ])
+    func repairOnlyDoesNotRestoreARemovedBlock(_ variation: String) async throws {
+        let fixture = try ClaudeShellFixture()
+        defer { fixture.remove() }
+        _ = try fixture.writeOrphanedBlock()
+        let bin = fixture.shim.deletingLastPathComponent()
+        if variation == "before-the-call-folder-exists" {
+            try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700])
+        }
+        let manager = fixture.manager()
+        // The check that makes auto-maintain decide to repair.
+        #expect((await manager.inspect()).needsShimRepair)
+        // The user takes the block out of .zshrc.
+        let removed = Data("# User settings, saved again without the Blabee block\n".utf8)
+        let lockPath = fixture.directory.appendingPathComponent(".setup.lock").path
+        let result: ClaudeAutoConnectSetup.Inspection
+        if variation == "while-waiting-for-the-lock" {
+            // Another setup operation holds the lock when the repair starts,
+            // and the block goes while the repair waits for it.
+            try FileManager.default.createDirectory(at: fixture.directory, withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700])
+            let lock = open(lockPath, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+            try #require(lock >= 0)
+            defer { close(lock) }
+            try #require(flock(lock, LOCK_EX | LOCK_NB) == 0)
+            let repair = Task { await manager.enable(repairOnly: true) }
+            // enable() makes bin/ after its first look at .zshrc and just
+            // before it starts waiting for the lock.
+            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while !FileManager.default.fileExists(atPath: bin.path), ContinuousClock.now < deadline {
+                try await Task.sleep(nanoseconds: 1_000_000)
+            }
+            guard FileManager.default.fileExists(atPath: bin.path) else {
+                Issue.record("The repair never reached the setup lock")
+                flock(lock, LOCK_UN)
+                _ = await repair.value
+                return
+            }
+            try removed.write(to: fixture.startup, options: .atomic)
+            flock(lock, LOCK_UN)
+            result = await repair.value
+        } else {
+            try removed.write(to: fixture.startup, options: .atomic)
+            result = await manager.enable(repairOnly: true)
+        }
+        // Setup is off now, and that is what is reported: not a repair, and
+        // not a file Blabee could not read.
+        #expect(!result.isEnabled && result.canEnable && !result.needsShimRepair && result.issue == nil)
+        #expect(result == (await manager.inspect()))
+        #expect(try Data(contentsOf: fixture.startup) == removed)
+        #expect(!FileManager.default.fileExists(atPath: fixture.shim.path))
+        #expect(try fixture.backupCount() == 0)
+        #expect(try fixture.stagedStartupFiles().isEmpty)
+        switch variation {
+        case "before-the-call":
+            #expect(!FileManager.default.fileExists(atPath: fixture.home.appendingPathComponent("Library").path))
+        case "before-the-call-folder-exists":
+            #expect(!FileManager.default.fileExists(atPath: lockPath))
+            #expect(try FileManager.default.contentsOfDirectory(atPath: bin.path).isEmpty)
+        default:
+            break
+        }
+    }
+
+    @Test("A repair-only enable still repairs while the exact block is in .zshrc", arguments: [
+        "missing-shim", "missing-shim-older-block", "older-block",
+    ])
+    func repairOnlyRepairsAnExactBlock(_ variation: String) async throws {
+        let fixture = try ClaudeShellFixture()
+        defer { fixture.remove() }
+        let manager = fixture.manager()
+        if variation == "older-block" { #expect((await manager.enable()).automaticConnectionReady) }
+        let saved = try fixture.writeOrphanedBlock(suffix: "# User suffix\n", legacy: variation != "missing-shim")
+        let before = try FileManager.default.attributesOfItem(atPath: fixture.startup.path)
+        let backups = try fixture.backupCount()
+        let observed = await manager.inspect()
+        // A missing connection file is reported as that, whatever the block's format.
+        #expect(observed.needsShimRepair == (variation != "older-block"))
+        #expect(observed.needsSetupRefresh == (variation == "older-block"))
+        #expect(observed.canEnable && !observed.automaticConnectionReady)
+
+        let repaired = await manager.enable(repairOnly: true)
+        #expect(repaired.automaticConnectionReady && !repaired.needsShimRepair && !repaired.needsSetupRefresh)
+        #expect(repaired == (await manager.inspect()))
+        #expect(FileManager.default.fileExists(atPath: fixture.shim.path))
+        let after = try FileManager.default.attributesOfItem(atPath: fixture.startup.path)
+        if variation == "missing-shim" {
+            // As with the button: only the connection file is written.
+            #expect(try Data(contentsOf: fixture.startup) == saved)
+            #expect(before[.systemFileNumber] as? NSNumber == after[.systemFileNumber] as? NSNumber)
+            #expect(before[.modificationDate] as? Date == after[.modificationDate] as? Date)
+            #expect(try fixture.backupCount() == backups)
+        } else {
+            // An exact older block is rewritten in place, with one backup.
+            let expected = (fixture.original ?? Data())
+                + Data(ClaudeAutoConnectSetup.managedBlock(binPath: fixture.shim.deletingLastPathComponent().path).utf8)
+                + Data("# User suffix\n".utf8)
+            #expect(try Data(contentsOf: fixture.startup) == expected)
+            #expect(try fixture.backupCount() == backups + 1)
+        }
+        #expect(try fixture.stagedStartupFiles().isEmpty)
+        // A second repair finds nothing left to do.
+        #expect((await manager.enable(repairOnly: true)) == repaired)
+        #expect(try fixture.backupCount() == (variation == "missing-shim" ? backups : backups + 1))
+    }
+
+    @Test("A repair-only enable refuses what needs a manual check, as the button does", arguments: ["edited", "shim-without-block"])
+    func repairOnlyRefusesManualReview(_ variation: String) async throws {
+        let fixture = try ClaudeShellFixture()
+        defer { fixture.remove() }
+        let manager = fixture.manager()
+        if variation == "edited" {
+            let source = String(decoding: try fixture.writeOrphanedBlock(), as: UTF8.self)
+                .replacingOccurrences(of: "    export PATH\n", with: "    export OTHER_PATH\n")
+            try Data(source.utf8).write(to: fixture.startup)
+        } else {
+            #expect((await manager.enable()).automaticConnectionReady)
+            try #require(fixture.original).write(to: fixture.startup)
+        }
+        let startup = try Data(contentsOf: fixture.startup)
+        let shim = try? Data(contentsOf: fixture.shim)
+        let backups = try fixture.backupCount()
+        let result = await manager.enable(repairOnly: true)
+        #expect(!result.isEnabled && !result.canEnable && result.issue == .manualReview)
+        #expect(try Data(contentsOf: fixture.startup) == startup)
+        #expect((try? Data(contentsOf: fixture.shim)) == shim)
+        #expect(try fixture.backupCount() == backups)
+        #expect(try fixture.stagedStartupFiles().isEmpty)
     }
 
     @Test("Orphan repair refuses edited, duplicate, foreign, or unsafe configuration", arguments: [
@@ -223,13 +465,19 @@ struct ClaudeAutoConnectSetupTests {
             try FileManager.default.createSymbolicLink(at: fixture.startup, withDestinationURL: target)
         }
         let shim = try? Data(contentsOf: fixture.shim)
+        let before = try FileManager.default.attributesOfItem(atPath: fixture.startup.path)
         let manager = fixture.manager()
         for result in [await manager.inspect(), await manager.enable(), await manager.disable()] {
             #expect(!result.isEnabled && !result.canEnable && !result.canDisable && result.canLaunch)
-            #expect(result.issue == .manualReview)
+            #expect(result.issue == .manualReview && !result.needsShimRepair)
         }
+        let after = try FileManager.default.attributesOfItem(atPath: fixture.startup.path)
         #expect(try Data(contentsOf: fixture.startup) == Data(source.utf8))
+        #expect(before[.systemFileNumber] as? NSNumber == after[.systemFileNumber] as? NSNumber)
+        #expect(before[.modificationDate] as? Date == after[.modificationDate] as? Date)
         #expect((try? Data(contentsOf: fixture.shim)) == shim)
+        #expect(try fixture.backupCount() == 0)
+        #expect(try fixture.stagedStartupFiles().isEmpty)
     }
 
     @Test("An editor race during orphan repair preserves user changes and rolls back only the exact new shim", arguments: [
@@ -485,6 +733,7 @@ struct ClaudeAutoConnectSetupTests {
         let manager = fixture.manager()
         let observed = await manager.inspect()
         #expect(!observed.isEnabled && observed.canEnable && !observed.canDisable && !observed.automaticConnectionReady)
+        #expect(observed.needsShimRepair)
         #expect(try Data(contentsOf: fixture.startup) == legacy)
         #expect(!FileManager.default.fileExists(atPath: fixture.directory.path))
         let repaired = await manager.enable()

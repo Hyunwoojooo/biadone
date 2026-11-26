@@ -154,6 +154,9 @@ final class PetViewModel: ObservableObject {
     private let startClaude: (@MainActor () async throws -> Void)?
     private let connectClaude: (@MainActor (UUID, ClaudeInstalledLauncher.TerminalApplication) async throws -> PetClaudeLauncher.LaunchReceipt?)?
     let claudeConnection: PetClaudeConnectionController
+    /// Why the last Turn On Terminal Auto-Connect press saved nothing. The
+    /// next press clears it; nothing is retried in between.
+    @Published private(set) var claudeTerminalAutoConnectIssue: String?
     private let connectionSetupStore: any PetConnectionSetupSelectionStoring
     private let connectionSetupPollLimit: Int
     private let connectionSetupPollIntervalNanoseconds: UInt64
@@ -168,6 +171,38 @@ final class PetViewModel: ObservableObject {
     private var connectionSetupReturnCheckID: UUID?
     private var connectionSetupReturnCheckTask: Task<Void, Never>?
     private var connectionSetupScopeGeneration: UInt64 = 0
+    /// Connection choices that outlive one run. nil keeps them in memory, so
+    /// previews and fixtures never touch a real preferences domain.
+    private let connectionDefaults: UserDefaults?
+    private var allFoldersMigrationRecordedInMemory = false
+    /// The user's auto-maintain choice, read once from the connection
+    /// preferences. Until it is on, starting the app checks and repairs nothing.
+    @Published private(set) var connectionAutoMaintainConsent: PetConnectionAutoMaintainConsent
+    @Published private(set) var connectionMaintenanceNotices: [PetConnectionMaintenanceNotice] = [] {
+        didSet {
+            guard oldValue != connectionMaintenanceNotices else { return }
+            onPanelLayoutChanged?()
+            onAttentionChanged?(hasAttention)
+        }
+    }
+    /// One busy window for the whole of stage two. It counts as a connection
+    /// operation, so it never overlaps one the user started.
+    @Published private(set) var isConnectionMaintenanceInFlight = false
+    /// The latest stage-two run, kept so that shutdown can cancel it.
+    private(set) var connectionMaintenanceTask: Task<Void, Never>?
+    /// Each kind of notice is shown once per run.
+    private var connectionMaintenanceKindsShown: Set<PetConnectionMaintenanceNotice.Kind> = []
+    /// The scope move and the Claude repair are each tried once per run,
+    /// whatever the result. A failed attempt is not repeated.
+    private var connectionMaintenanceScopeMoveTried = false
+    private var connectionMaintenanceClaudeRepairTried = false
+    /// Stage one moved the Codex scope in this run. Stage two tells the user.
+    private var connectionMaintenanceMovedScope = false
+    /// The first-run automatic connection is started at most once per app run.
+    private var firstRunAutomaticConnectionStarted = false
+    /// It is waiting for other work to finish. This counts as an operation in
+    /// flight; Stop and the end of first run withdraw it.
+    @Published private(set) var firstRunAutomaticConnectionPending = false
 
     /// Observations and delayed setup work belong to one UI, selection and
     /// service generation. Neither a matching project alone nor returning to
@@ -208,6 +243,8 @@ final class PetViewModel: ObservableObject {
             }, configure: { [weak self] provider in
                 guard let self, !self.isShuttingDown else { throw CancellationError() }
                 try await self.configureConnectionProvider(provider)
+            }, connectButtonPressed: { [weak self] in
+                self?.connectButtonStartedConnection()
             })
         connectionSetupChanges = controller.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
@@ -437,7 +474,16 @@ final class PetViewModel: ObservableObject {
     @Published private(set) var onboardingServiceState: PetServiceRegistrationState = .unknown
     @Published private(set) var appOwnedServiceState: PetAppServiceState = .disabled
     @Published private(set) var isAppOwnedServiceEnabled = false
-    @Published private(set) var codexPluginSetupState: CodexPluginSetupState = .unchecked
+    /// Set only by a Plugin check, connect, disconnect or migration the user
+    /// started. Each of them read the installed Plugin from Codex, so the
+    /// version it found is saved here for auto-maintain, which compares it
+    /// with the Plugin in the app instead of running Codex.
+    @Published private(set) var codexPluginSetupState: CodexPluginSetupState = .unchecked {
+        didSet {
+            guard let connectionDefaults else { return }
+            PetCodexPluginVersionStore(defaults: connectionDefaults).record(codexPluginSetupState)
+        }
+    }
     @Published private var rawCodexHookReadiness: PetHookReadinessState = .unchecked
     @Published private var checkedHookProjectPath: String?
     @Published private(set) var selectedHookProjectPath: String?
@@ -453,6 +499,9 @@ final class PetViewModel: ObservableObject {
     @Published private(set) var configuredProjectPaths: [String] = []
     @Published private(set) var configuredProjectPathsAreAuthoritative = false
     @Published private(set) var configuredProjectScopeExists = false
+    /// The OS account home in its saved form, from the onboarding adapter.
+    /// nil until it has been read, or when the adapter cannot provide one.
+    @Published private(set) var accountHomePath: String?
     @Published private(set) var onboardingError: String?
     @Published private(set) var appUpdateState: PetAppUpdateState = .notChecked
     @Published private(set) var appUpdateSettingsRequestID = UUID()
@@ -560,6 +609,7 @@ final class PetViewModel: ObservableObject {
         connectClaude: (@MainActor (UUID, ClaudeInstalledLauncher.TerminalApplication) async throws -> PetClaudeLauncher.LaunchReceipt?)? = nil,
         claudeConnection: PetClaudeConnectionController? = nil,
         connectionSetupStore: (any PetConnectionSetupSelectionStoring)? = nil,
+        connectionDefaults: UserDefaults? = nil,
         connectionSetupPollLimit: Int = 60,
         connectionSetupPollIntervalNanoseconds: UInt64 = 500_000_000,
         onboardingAdapter: any PetOnboardingAdapting = PetUnavailableOnboardingAdapter(),
@@ -602,6 +652,9 @@ final class PetViewModel: ObservableObject {
         self.connectClaude = connectClaude
         self.claudeConnection = claudeConnection ?? PetClaudeConnectionController()
         self.connectionSetupStore = connectionSetupStore ?? PetConnectionSetupMemorySelectionStore()
+        self.connectionDefaults = connectionDefaults
+        connectionAutoMaintainConsent = connectionDefaults
+            .map { PetConnectionAutoMaintainStore(defaults: $0).consent } ?? .undecided
         self.connectionSetupPollLimit = max(1, connectionSetupPollLimit)
         self.automaticUpdateDefaults = automaticUpdateDefaults
         self.automaticUpdateNow = automaticUpdateNow
@@ -646,6 +699,7 @@ final class PetViewModel: ObservableObject {
 
     deinit {
         pollingTask?.cancel()
+        connectionMaintenanceTask?.cancel()
     }
 
     var focusedInteraction: PetInteraction? {
@@ -820,6 +874,7 @@ final class PetViewModel: ObservableObject {
     var hasVisibleStatusMessage: Bool {
         selectionDeliveryNotice != nil || lastError != nil
             || visibleShortcutDiagnostic != nil || providerDiagnostic != nil || availableUpdateMessage != nil
+            || !connectionMaintenanceNotices.isEmpty
     }
 
     var hasPersistentApprovalResolutionError: Bool {
@@ -829,7 +884,8 @@ final class PetViewModel: ObservableObject {
     var hasAttention: Bool {
         productAccessAllowsActions && (hasNewPermissionNotice
             || (providerAllowsSelection && fifoHeadInteraction?.isSelectionReady == true)
-            || hasPersistentApprovalResolutionError || selectionDeliveryNotice != nil)
+            || hasPersistentApprovalResolutionError || selectionDeliveryNotice != nil
+            || !connectionMaintenanceNotices.isEmpty)
     }
 
     var productAccessAllowsActions: Bool { productAccess?.allowsActions ?? true }
@@ -1139,6 +1195,38 @@ final class PetViewModel: ObservableObject {
         updateClaudeConnection()
     }
 
+    /// The Claude detail's main button. It does what the shared setup card
+    /// does for Claude alone: starts the service if it is off, then saves
+    /// terminal auto-connect. It never asks for a folder or opens a terminal,
+    /// and leaves the Codex scope, the saved tool selection and the
+    /// auto-maintain choice as they are.
+    func enableClaudeTerminalAutoConnect() async {
+        guard supportsClaudeConnectionSetup, !isOnboardingOperationInFlight else { return }
+        claudeTerminalAutoConnectIssue = nil
+        do {
+            _ = try await claudeConnection.configureAutomaticConnection(prepareService: { [self] in
+                let context = errorDiagnostics?.captureContext()
+                do {
+                    // The registration read here is what the shared card inspects
+                    // before it decides whether a service may be started.
+                    refreshLocalOnboardingState()
+                    try await startConnectionSetupService(requireAppOwnedConnectionSetupService(), continuation: nil)
+                } catch {
+                    if !(error is CancellationError) {
+                        recordConnectionDiagnostic(.init(provider: .claude, stage: .serviceStart,
+                            reason: (error as? PetClaudeConnectionController.Failure)?.reason ?? .serviceUnavailable), context: context)
+                    }
+                    throw error
+                }
+            })
+        } catch is CancellationError {
+        } catch {
+            claudeTerminalAutoConnectIssue = (error as? LocalizedError)?.errorDescription
+                ?? PetL10n.text("Unable to turn on terminal auto-connect. Please check again.", korean: "터미널 자동 연결을 켜지 못했습니다. 다시 확인해 주세요.")
+        }
+        publishConnectionSetupObservation()
+    }
+
     private func prepareClaudeConnectionService() async throws -> PetClaudeConnectionController.ServiceIdentity {
         guard let appService, !isShuttingDown else { throw PetClaudeLauncher.Failure.serviceChanged }
         if appService.state == .disabled {
@@ -1175,7 +1263,7 @@ final class PetViewModel: ObservableObject {
             }
             try await Task.sleep(nanoseconds: 200_000_000)
         }
-        throw PetClaudeConnectionController.Failure(detail: PetL10n.text("The service connection check is delayed. Check service status above, then choose Claude connection again.", korean: "서비스 연결 확인이 지연되고 있습니다. 위의 서비스 상태를 확인한 뒤 Claude 연결을 다시 선택해 주세요."))
+        throw PetClaudeConnectionController.Failure(detail: PetL10n.text("The service connection check is delayed. Check service status above, then choose Open a New Claude Window from the App again.", korean: "서비스 연결 확인이 지연되고 있습니다. 위의 서비스 상태를 확인한 뒤 앱에서 새 Claude 창 열기를 다시 선택해 주세요."))
     }
 
     func showConnectedClaudeSession() async {
@@ -1405,8 +1493,294 @@ final class PetViewModel: ObservableObject {
             && focusedInteraction.choice(slot: 4)?.enabled == true
     }
 
+    // MARK: All folders
+
+    /// Set once the saved scope has been looked at for the one-time move
+    /// from "home only" to all folders, when Connect saved the new default, or
+    /// when the user used the all-folders switch. After that a home-only
+    /// scope is the user's choice and is never moved again.
+    static let allFoldersMigratedDefaultsKey = "com.biadone.blabee.connection.allFoldersMigrated.v1"
+
+    private var allFoldersMigrationRecorded: Bool {
+        connectionDefaults?.bool(forKey: Self.allFoldersMigratedDefaultsKey) ?? allFoldersMigrationRecordedInMemory
+    }
+
+    private func recordAllFoldersMigration() {
+        if let connectionDefaults {
+            connectionDefaults.set(true, forKey: Self.allFoldersMigratedDefaultsKey)
+        } else {
+            allFoldersMigrationRecordedInMemory = true
+        }
+    }
+
+    /// The saved scope is all folders. An unreadable scope is never reported as on.
+    var configuredScopeIsAllFolders: Bool {
+        configuredProjectPathsAreAuthoritative && CoordinatorProjectScope.isAllFolders(configuredProjectPaths)
+    }
+
+    /// Adding and removing folders. Hidden while all folders is on.
+    var canEditProjectFolders: Bool {
+        canMutateOnboardingProjects && !configuredScopeIsAllFolders
+    }
+
+    /// A service that may already have loaded the saved scope keeps it until
+    /// it restarts. When that cannot be ruled out, assume there is one.
+    private var serviceMayHoldLoadedProjectScope: Bool {
+        guard let appService else { return true }
+        if appService.hasOwnedChild || appService.isTransitioning { return true }
+        switch onboardingServiceState {
+        case .notRegistered, .notFound:
+            // No service of ours, yet something answered: it has its own scope.
+            return snapshot != nil || firstRunSetupSnapshot != nil
+        case .enabled, .requiresApproval, .unknown:
+            return true
+        }
+    }
+
+    /// Moves a saved scope of exactly the account home to all folders, once
+    /// per user. Does nothing when the move was already recorded, when a
+    /// service may hold the old scope (moving then would leave "saved but not
+    /// applied" until a restart), or when the saved scope is anything else.
+    /// Records the move once the scope was read and settled either way; a
+    /// skipped, unreadable or failed attempt is not recorded.
+    @discardableResult
+    func migrateHomeScopeToAllFoldersIfEligible() -> Bool {
+        guard !isShuttingDown, !allFoldersMigrationRecorded,
+              !isOnboardingConfigurationOperationInFlight else { return false }
+        reloadOnboardingState()
+        guard !serviceMayHoldLoadedProjectScope, configuredProjectPathsAreAuthoritative else { return false }
+        // Without the account home a home-only scope cannot be told from a
+        // chosen list. Nothing was settled, so a later start looks again.
+        guard let home = accountHomePath else { return false }
+        guard configuredProjectScopeExists, configuredProjectPaths == [home] else {
+            recordAllFoldersMigration()
+            return false
+        }
+        do {
+            let moved = try onboardingAdapter.migrateHomeDefaultScopeToAllFolders()
+            recordAllFoldersMigration()
+            reloadOnboardingState()
+            return moved
+        } catch {
+            reloadOnboardingState(operationError: String(describing: error))
+            return false
+        }
+    }
+
+    /// The Settings switch. The user asked for it, so it is saved at once even
+    /// while a service runs; the existing restart guidance covers applying it.
+    func setAllFoldersScope(_ enabled: Bool) {
+        guard canMutateOnboardingProjects, !isShuttingDown else { return }
+        recordAllFoldersMigration()
+        cancelStorageRecovery()
+        let operationError: String?
+        do {
+            try onboardingAdapter.setAllFoldersScope(enabled)
+            operationError = nil
+        } catch {
+            operationError = String(describing: error)
+        }
+        reloadOnboardingState(operationError: operationError)
+    }
+
+    // MARK: Connection auto-maintain
+
+    /// Tools the user saved as their selection. Auto-maintain looks at these
+    /// only; a tool the app merely suggests was never chosen.
+    private var savedConnectionSelection: Set<PetConnectionSetupProvider> {
+        connectionSetupStore.load() ?? []
+    }
+
+    private func saveConnectionAutoMaintainConsent(_ consent: PetConnectionAutoMaintainConsent) {
+        if let connectionDefaults {
+            PetConnectionAutoMaintainStore(defaults: connectionDefaults).consent = consent
+        }
+        if connectionAutoMaintainConsent != consent { connectionAutoMaintainConsent = consent }
+        // Any decision answers the offer, wherever it was made.
+        if consent != .undecided, connectionMaintenanceNotices.contains(where: \.isOffer) {
+            connectionMaintenanceNotices.removeAll(where: \.isOffer)
+        }
+    }
+
+    /// The shared card's own Connect button started a connection. That press
+    /// is the consent, and only while the choice is still open: a choice the
+    /// user turned off is not turned back on.
+    private func connectButtonStartedConnection() {
+        guard connectionAutoMaintainConsent == .undecided else { return }
+        saveConnectionAutoMaintainConsent(.enabled)
+    }
+
+    /// The Settings switch and the two buttons of the offer. Turning it on
+    /// checks and repairs once, at once. The scope move is left to the next
+    /// app start, because a running service already holds the saved scope.
+    func setConnectionAutoMaintain(_ enabled: Bool) {
+        guard !isShuttingDown else { return }
+        let turnedOn = enabled && connectionAutoMaintainConsent != .enabled
+        saveConnectionAutoMaintainConsent(enabled ? .enabled : .disabled)
+        guard turnedOn, !firstRunSetupActive, !isConnectionMaintenanceInFlight else { return }
+        connectionMaintenanceTask = Task { [weak self] in await self?.checkAndRepairConnections() }
+    }
+
+    /// Stage one, at app start before the service is started: the one-time
+    /// move of a home-only Codex scope to all folders. It edits one file and
+    /// runs nothing. The service has not read the scope yet, so no restart
+    /// follows. Without consent, or for a user who did not select Codex,
+    /// nothing is read or written. A move is told to the user by stage two.
+    func runConnectionMaintenanceBeforeServiceStart() {
+        guard connectionAutoMaintainConsent == .enabled, !firstRunSetupActive, !isShuttingDown,
+              !connectionMaintenanceScopeMoveTried, savedConnectionSelection.contains(.codex) else { return }
+        // A failed write is not recorded as done, so this is the only guard
+        // against trying it twice in one run.
+        connectionMaintenanceScopeMoveTried = true
+        if migrateHomeScopeToAllFoldersIfEligible() { connectionMaintenanceMovedScope = true }
+    }
+
+    /// Stage two, at app start after the service start was requested. Off:
+    /// nothing. Undecided: at most the one offer, from two saved values, with
+    /// no file read and no process started. On: check, repair, report.
+    func runConnectionMaintenanceAfterLaunch() async {
+        guard !firstRunSetupActive, !isShuttingDown else { return }
+        switch connectionAutoMaintainConsent {
+        case .undecided:
+            if !savedConnectionSelection.isEmpty { postConnectionMaintenanceNotice(.offerAutoMaintain) }
+        case .disabled:
+            break
+        case .enabled:
+            await checkAndRepairConnections()
+        }
+    }
+
+    private var connectionMaintenanceMayContinue: Bool {
+        connectionAutoMaintainConsent == .enabled && !firstRunSetupActive && !isShuttingDown && !Task.isCancelled
+    }
+
+    /// Repairs only setup that was already there and reports the rest. It
+    /// never runs Codex, starts or restarts the service, installs or updates
+    /// a Codex Plugin, creates a scope, opens a window or a terminal, and it
+    /// does not run while a connection operation the user started is in
+    /// flight.
+    private func checkAndRepairConnections() async {
+        guard connectionMaintenanceMayContinue, !isOnboardingOperationInFlight else { return }
+        isConnectionMaintenanceInFlight = true
+        defer { isConnectionMaintenanceInFlight = false }
+        let selected = savedConnectionSelection
+        await maintainClaudeConnection(isSelected: selected.contains(.claude))
+        if selected.contains(.codex), connectionMaintenanceMayContinue {
+            await reportCodexConnection()
+        }
+        publishConnectionSetupObservation()
+    }
+
+    private func maintainClaudeConnection(isSelected: Bool) async {
+        guard supportsClaudeConnectionSetup else { return }
+        // Reads the shell setup; changes nothing.
+        await claudeConnection.refresh()
+        guard connectionMaintenanceMayContinue, let inspection = claudeConnection.inspection else { return }
+        switch PetConnectionMaintenanceRules.claudeAction(for: inspection, isSelected: isSelected) {
+        case .nothing:
+            break
+        case .review:
+            postConnectionMaintenanceNotice(.claudeNeedsReview, reason: inspection.detail)
+        case .repair:
+            guard !connectionMaintenanceClaudeRepairTried else { return }
+            connectionMaintenanceClaudeRepairTried = true
+            do {
+                // Repair-only: the block the rule above found may be gone by
+                // the time this writes, and setup the user turned off in
+                // between is not turned back on. It starts no service and
+                // saves at most once.
+                let repaired = try await claudeConnection.configureAutomaticConnection(repairOnly: true)
+                switch PetConnectionMaintenanceRules.claudeRepairNotice(after: repaired) {
+                case .repairFailed?: postConnectionMaintenanceNotice(.repairFailed, reason: repaired.detail)
+                case let kind?: postConnectionMaintenanceNotice(kind)
+                case nil: break
+                }
+            } catch is CancellationError {
+            } catch {
+                postConnectionMaintenanceNotice(.repairFailed, reason: (error as? LocalizedError)?.errorDescription)
+            }
+        }
+    }
+
+    /// Codex is never run here: no Plugin list, no Hook trust, no check of
+    /// its executable. That check asks Apple's notarization service online
+    /// and shares its failure record with selection delivery, so one failure
+    /// at an app start without a network would block deliveries for ten
+    /// minutes. Only the saved scope, the saved Plugin version and the app's
+    /// own Plugin files are read. A Plugin that was removed or turned off, or
+    /// Hooks that lost their trust, show when the connection screen is opened.
+    private func reportCodexConnection() async {
+        if connectionMaintenanceMovedScope { postConnectionMaintenanceNotice(.movedCodexScopeToAllFolders) }
+        // A scope being saved right now belongs to the user's own operation.
+        guard !isOnboardingConfigurationOperationInFlight else { return }
+        refreshLocalOnboardingState()
+        let scope: PetConnectionMaintenanceRules.CodexScope = !configuredProjectPathsAreAuthoritative ? .unreadable
+            : !configuredProjectScopeExists ? .missing
+            : configuredProjectPaths.isEmpty ? .empty : .saved
+        switch PetConnectionMaintenanceRules.codexScopeDecision(scope) {
+        case .leaveAlone:
+            return
+        case .notify(let kind):
+            postConnectionMaintenanceNotice(kind)
+            return
+        case .comparePluginVersion:
+            break
+        }
+        // Nothing to compare until a check the user started has read the
+        // installed Plugin once.
+        guard let lastSeen = connectionDefaults.flatMap({ PetCodexPluginVersionStore(defaults: $0).installedVersion })
+        else { return }
+        let bundled = await codexPluginSetupManager.bundledPluginVersion()
+        guard connectionMaintenanceMayContinue,
+              let kind = PetConnectionMaintenanceRules.codexPluginUpdateNotice(
+                bundledVersion: bundled, lastSeenInstalledVersion: lastSeen) else { return }
+        postConnectionMaintenanceNotice(kind)
+    }
+
+    private func postConnectionMaintenanceNotice(
+        _ kind: PetConnectionMaintenanceNotice.Kind, reason: String? = nil
+    ) {
+        guard connectionMaintenanceKindsShown.insert(kind).inserted else { return }
+        let reason = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        connectionMaintenanceNotices.append(.init(kind: kind, reason: reason?.isEmpty == false ? reason : nil))
+    }
+
+    /// One notice at a time, where the selection delivery notice is shown.
+    /// That one is about work the user just chose, so it comes first.
+    var visibleConnectionMaintenanceNotice: PetConnectionMaintenanceNotice? {
+        selectionDeliveryNotice == nil ? connectionMaintenanceNotices.first : nil
+    }
+
+    func dismissConnectionMaintenanceNotice(_ id: UUID) {
+        guard connectionMaintenanceNotices.contains(where: { $0.id == id }) else { return }
+        connectionMaintenanceNotices.removeAll { $0.id == id }
+    }
+
+    /// Leads to Settings → Connection, where the existing buttons do the
+    /// work. It starts nothing beyond what opening that tab already does.
+    func openConnectionSettings(fromMaintenanceNotice id: UUID) {
+        guard supportsProductSettings, connectionMaintenanceNotices.contains(where: {
+            $0.id == id && $0.opensConnectionSettings
+        }) else { return }
+        dismissConnectionMaintenanceNotice(id)
+        cancelShortcutSettings()
+        clearLegacyCodexPluginMigrationConfirmation()
+        cancelLegacyShellCleanup()
+        selectedSettingsTab = .connection
+        isShowingOnboarding = true
+        setExpanded(true)
+        refreshLocalOnboardingState()
+    }
+
     var hookReadinessProjectPaths: [String] {
-        (configuredProjectPathsAreAuthoritative ? Set(configuredProjectPaths) : activeProjectPaths).sorted()
+        let paths = configuredProjectPathsAreAuthoritative ? Set(configuredProjectPaths) : activeProjectPaths
+        // All folders has no single project to ask Codex about, and how Codex
+        // answers for "/" is unverified. Its Hook trust is checked in the
+        // account home, so there is nothing to choose between.
+        if paths.contains(CoordinatorProjectScope.allFoldersPath) {
+            return accountHomePath.map { [$0] } ?? []
+        }
+        return paths.sorted()
     }
 
     var hookReadinessProjectPath: String? {
@@ -1435,10 +1809,70 @@ final class PetViewModel: ObservableObject {
         await connectionSetup.refresh()
     }
 
-    func connectSelectedProviders() async {
+    /// `asConnectButton` marks the shared card's own Connect button. Retry and
+    /// "Installed? Continue Setup" run the same connection without it.
+    func connectSelectedProviders(asConnectButton: Bool = false) async {
         guard !isOnboardingOperationInFlight, !isShuttingDown else { return }
         connectionSetupProjectIssue = nil
-        await connectionSetup.connect()
+        await connectionSetup.connect(asConnectButton: asConnectButton)
+    }
+
+    /// Onboarding asks for the auto-maintain choice on the step before its
+    /// setup step. The checkbox starts on, except for a user who turned
+    /// auto-maintain off before, and saving that step saves the choice here.
+    func bindFirstRunConnectionChoice(_ controller: PetFirstRunController) {
+        controller.connectsToolsAutomatically = connectionAutoMaintainConsent != .disabled
+        controller.onConnectionChoiceSaved = { [weak self] automatic in
+            self?.setConnectionAutoMaintain(automatic)
+        }
+    }
+
+    private var isFirstRunAutomaticConnectionDue: Bool {
+        firstRunSetupActive && connectionAutoMaintainConsent == .enabled
+            && !firstRunAutomaticConnectionStarted && !isShuttingDown
+    }
+
+    /// What the shared card does when it appears. In first run with the
+    /// connection choice on, that is the connection itself, once; every other
+    /// time it is the read-only check. One entry means the check and the
+    /// connection never race, and the environment is checked once.
+    func connectionSetupCardAppeared() async {
+        if isFirstRunAutomaticConnectionDue {
+            await connectAutomaticallyInFirstRun()
+        } else {
+            await refreshConnectionSetup()
+        }
+    }
+
+    /// First run, once per app run: the connection the user agreed to on the
+    /// step before the setup step. It is the Connect button's work without
+    /// the button, and it takes the tools it finds as the selection. Other
+    /// work in flight is waited for rather than raced, and while it waits the
+    /// screen stays busy, so Stop is there and Connect is not. Stop and the
+    /// end of first run withdraw it. Without the choice on, and outside
+    /// first run, it does nothing.
+    func connectAutomaticallyInFirstRun() async {
+        guard isFirstRunAutomaticConnectionDue else { return }
+        firstRunAutomaticConnectionStarted = true
+        firstRunAutomaticConnectionPending = true
+        while isOnboardingWorkInFlight {
+            do { try await Task.sleep(nanoseconds: connectionSetupPollIntervalNanoseconds) }
+            catch {
+                // The card went away before anything was started, so the
+                // next time it appears may start it. A withdrawn one stays so.
+                if firstRunAutomaticConnectionPending {
+                    firstRunAutomaticConnectionPending = false
+                    firstRunAutomaticConnectionStarted = false
+                }
+                return
+            }
+            guard firstRunAutomaticConnectionPending else { return }
+        }
+        guard firstRunAutomaticConnectionPending else { return }
+        firstRunAutomaticConnectionPending = false
+        guard firstRunSetupActive, connectionAutoMaintainConsent == .enabled, !isShuttingDown else { return }
+        connectionSetupProjectIssue = nil
+        await connectionSetup.connectAutomatically()
     }
 
     /// One explicit recovery action resumes the complete setup flow. Keep the
@@ -1478,6 +1912,9 @@ final class PetViewModel: ObservableObject {
     }
 
     func cancelConnectionSetup() {
+        // A first-run automatic connection that is still waiting has started
+        // nothing yet. Stop means it must not start afterwards either.
+        if firstRunAutomaticConnectionPending { firstRunAutomaticConnectionPending = false }
         codexSetupContinuationID = nil
         codexSetupContinuationTask?.cancel()
         connectionSetupReturnCheckID = nil
@@ -1673,9 +2110,11 @@ final class PetViewModel: ObservableObject {
             if let issue = codexProjectScopeIssue {
                 codex = .init(status: .needsAction, detail: issue)
             } else if !configuredProjectScopeExists {
-                codex = .init(status: .available, detail: PetL10n.text("Choose Connect to use your home folder and its subfolders. You can change this in advanced settings.", korean: "연결하기를 누르면 홈 폴더와 하위 폴더를 사용합니다. 고급 설정에서 범위를 바꿀 수 있습니다."))
+                codex = .init(status: .available, detail: PetL10n.text("Choose Connect to use Codex in all folders. You can change this in advanced settings.", korean: "연결하기를 누르면 모든 폴더에서 사용합니다. 고급 설정에서 범위를 바꿀 수 있습니다."))
             } else if projectSettingsNeedRestart {
-                codex = .init(status: .needsAction, detail: PetL10n.text("The working folder was saved. Finish any active tasks, then restart the service in advanced settings to apply it.", korean: "작업 폴더는 저장됐습니다. 기존 작업을 마친 뒤 고급 설정에서 서비스를 다시 시작해 적용해 주세요."))
+                codex = .init(status: .needsAction, detail: configuredScopeIsAllFolders
+                    ? PetL10n.text("All folders was saved. Finish any active tasks, then restart the service in advanced settings to apply it.", korean: "모든 폴더 설정은 저장됐습니다. 기존 작업을 마친 뒤 고급 설정에서 서비스를 다시 시작해 적용해 주세요.")
+                    : PetL10n.text("The working folder was saved. Finish any active tasks, then restart the service in advanced settings to apply it.", korean: "작업 폴더는 저장됐습니다. 기존 작업을 마친 뒤 고급 설정에서 서비스를 다시 시작해 적용해 주세요."))
             } else if !hasVerifiedServiceConnection {
                 codex = .init(status: .available, detail: PetL10n.text("Choose Connect to prepare Blabee and check the Codex connection.", korean: "연결하기를 누르면 Blabee를 준비하고 Codex 연결 상태를 확인합니다."))
             } else if connectionSetupSnapshot?.codexSettingsEvidence == nil {
@@ -1683,7 +2122,9 @@ final class PetViewModel: ObservableObject {
             } else if codexHookReadiness != .trusted {
                 codex = .init(status: .needsAction, detail: codexHookReadiness.detail)
             } else {
-                codex = .init(status: .configured, detail: PetL10n.text("Setup is ready. Use a new Codex session in a registered working folder.", korean: "설정이 준비됐습니다. 등록한 작업 폴더의 새 Codex 세션에서 사용하세요."),
+                codex = .init(status: .configured, detail: configuredScopeIsAllFolders
+                    ? PetL10n.text("Setup is ready. Use a new Codex session in any folder.", korean: "설정이 준비됐습니다. 어느 폴더에서든 새 Codex 세션에서 사용하세요.")
+                    : PetL10n.text("Setup is ready. Use a new Codex session in a registered working folder.", korean: "설정이 준비됐습니다. 등록한 작업 폴더의 새 Codex 세션에서 사용하세요."),
                               sessionEvidence: connectionReadiness.status == .receiving ? .receivingCards : .notObserved)
             }
         }
@@ -1745,16 +2186,7 @@ final class PetViewModel: ObservableObject {
     private func prepareConnectionSetup() async throws {
         let continuation = codexSetupContinuationID
         try requireCurrentSetupContinuation(continuation)
-        // Only an app-owned service can receive the account credential through
-        // its private bootstrap. Never fall back to a newly registered agent.
-        guard let appService else {
-            throw PetClaudeConnectionController.Failure(detail: PetL10n.text("Prepare the connection using Blabee in Applications.", korean: "응용 프로그램 폴더의 Blabee에서 연결을 준비해 주세요."))
-        }
-        switch onboardingServiceState {
-        case .notRegistered, .notFound: break
-        case .enabled, .requiresApproval, .unknown:
-            throw PetClaudeConnectionController.Failure(detail: legacyServiceMigrationDetail)
-        }
+        let appService = try requireAppOwnedConnectionSetupService()
         // Initialize only a missing Codex scope before the first service launch.
         // A saved empty scope is intentional and must not expand on reconnect.
         // Claude uses the cwd of a later user-started session and needs no Codex root.
@@ -1767,13 +2199,22 @@ final class PetViewModel: ObservableObject {
                 await performOnboardingOperation(.project) {
                     do {
                         try onboardingAdapter.initializeDefaultProjectScopeIfMissing()
+                        // The scope now holds the new default (or what another
+                        // writer saved meanwhile). Either way it is settled.
+                        recordAllFoldersMigration()
                         reloadOnboardingState()
                     } catch {
-                        connectionSetupProjectIssue = PetL10n.text("Unable to save the default working folder. Check the folders in advanced settings and try again.", korean: "기본 작업 폴더를 저장하지 못했습니다. 고급 설정에서 폴더를 확인한 뒤 다시 시도해 주세요.")
+                        connectionSetupProjectIssue = PetL10n.text("Unable to save the default folder scope. Check the folders in advanced settings and try again.", korean: "기본 폴더 범위를 저장하지 못했습니다. 고급 설정에서 폴더를 확인한 뒤 다시 시도해 주세요.")
                         reloadOnboardingState(operationError: String(describing: error))
                     }
                     acceptOwnSetupPrerequisiteChange(continuation)
                 }
+            } else {
+                // A home-only scope from an earlier build moves to all folders
+                // here, before the service first reads it. Custom, empty and
+                // unreadable scopes, and a scope a service already holds, stay.
+                migrateHomeScopeToAllFoldersIfEligible()
+                acceptOwnSetupPrerequisiteChange(continuation)
             }
             try requireCurrentSetupContinuation(continuation)
             guard configuredProjectScopeExists, configuredProjectPathsAreAuthoritative,
@@ -1783,6 +2224,29 @@ final class PetViewModel: ObservableObject {
             }
         }
         try requireCurrentSetupContinuation(continuation)
+        try await startConnectionSetupService(appService, continuation: continuation)
+    }
+
+    /// Only an app-owned service can receive the account credential through
+    /// its private bootstrap. Never fall back to a newly registered agent.
+    private func requireAppOwnedConnectionSetupService() throws -> PetAppServiceController {
+        guard let appService else {
+            throw PetClaudeConnectionController.Failure(detail: PetL10n.text("Prepare the connection using Blabee in Applications.", korean: "응용 프로그램 폴더의 Blabee에서 연결을 준비해 주세요."))
+        }
+        switch onboardingServiceState {
+        case .notRegistered, .notFound: break
+        case .enabled, .requiresApproval, .unknown:
+            throw PetClaudeConnectionController.Failure(detail: legacyServiceMigrationDetail)
+        }
+        return appService
+    }
+
+    /// Turns on a service that is off and waits for its verified response.
+    /// The shared setup card and the Claude terminal auto-connect button both
+    /// end here; a service that is already answering is left as it is.
+    private func startConnectionSetupService(
+        _ appService: PetAppServiceController, continuation: UUID?
+    ) async throws {
         if appService.state == .disabled {
             await performOnboardingOperation(.service) {
                 appService.enable()
@@ -2027,17 +2491,25 @@ final class PetViewModel: ObservableObject {
               let active = (snapshot ?? firstRunSetupSnapshot)?.codexSettingsEvidence?.activeProjectPaths else {
             return false
         }
-        return Set(configuredProjectPaths) != active
+        // Compare what a service applies: a saved "/" is the one project "/".
+        return Set(CoordinatorProjectScope.effective(configuredProjectPaths))
+            != Set(CoordinatorProjectScope.effective(Array(active)))
     }
 
     var activeOnlyProjectPaths: [String] {
-        guard configuredProjectPathsAreAuthoritative else { return [] }
+        // Under a saved all-folders scope every active folder stays covered.
+        guard configuredProjectPathsAreAuthoritative, !configuredScopeIsAllFolders else { return [] }
         return activeProjectPaths
             .subtracting(configuredProjectPaths)
             .sorted()
     }
 
     var isOnboardingOperationInFlight: Bool {
+        isOnboardingWorkInFlight || firstRunAutomaticConnectionPending
+    }
+
+    /// The work a waiting first-run automatic connection waits for.
+    private var isOnboardingWorkInFlight: Bool {
         isOnboardingServiceOperationInFlight
             || isCodexPluginOperationInFlight
             || isOnboardingProjectOperationInFlight
@@ -2045,6 +2517,7 @@ final class PetViewModel: ObservableObject {
             || isCodexHookCheckInFlight || isStorageRecoveryOperationInFlight
             || connectionSetup.isWorking || claudeConnection.isWorking || isStartingClaude
             || isContinuingCodexConnectionSetup || isCheckingConnectionSetupAfterReturn
+            || isConnectionMaintenanceInFlight
     }
 
     private var isOnboardingConfigurationOperationInFlight: Bool {
@@ -2910,7 +3383,7 @@ final class PetViewModel: ObservableObject {
     }
 
     func chooseAndEnableProject() async {
-        guard canMutateOnboardingProjects else { return }
+        guard canEditProjectFolders else { return }
         await performOnboardingOperation(.project) {
             guard let projectURL = projectFolderChooser.chooseProjectFolder() else { return }
             let operationError: String?
@@ -2925,7 +3398,7 @@ final class PetViewModel: ObservableObject {
     }
 
     func disableConfiguredProject(_ path: String) async {
-        guard canMutateOnboardingProjects,
+        guard canEditProjectFolders,
               configuredProjectPaths.contains(path)
         else { return }
         await performOnboardingOperation(.project) {
@@ -3069,7 +3542,10 @@ final class PetViewModel: ObservableObject {
     /// system sleep stays allowed) and releases it when polling stops.
     private var pollingActivity: NSObjectProtocol?
 
-    func startPolling(intervalNanoseconds: UInt64 = 500_000_000) {
+    /// `maintainingConnections` is passed by the app only when it started
+    /// with onboarding already complete. Both stages still do nothing unless
+    /// the user turned connection auto-maintain on.
+    func startPolling(intervalNanoseconds: UInt64 = 500_000_000, maintainingConnections: Bool = false) {
         guard pollingTask == nil, !isShuttingDown else { return }
         if pollingActivity == nil {
             pollingActivity = ProcessInfo.processInfo.beginActivity(
@@ -3077,6 +3553,8 @@ final class PetViewModel: ObservableObject {
                 reason: "Blabee keeps approval cards available while Codex or Claude waits"
             )
         }
+        // Stage one finishes before the service reads its scope.
+        if maintainingConnections { runConnectionMaintenanceBeforeServiceStart() }
         appService?.startAtAppLaunch()
         pollingTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -3091,6 +3569,10 @@ final class PetViewModel: ObservableObject {
                     return
                 }
             }
+        }
+        if maintainingConnections {
+            // Stage two holds up neither the panel nor polling.
+            connectionMaintenanceTask = Task { [weak self] in await self?.runConnectionMaintenanceAfterLaunch() }
         }
     }
 
@@ -3112,6 +3594,7 @@ final class PetViewModel: ObservableObject {
 
     func shutdownAppOwnedService() async {
         isShuttingDown = true
+        connectionMaintenanceTask?.cancel()
         invalidateSelectionOperation()
         clearSelectionDeliveryNotice()
         endFirstRunSetup()
@@ -4723,6 +5206,9 @@ final class PetViewModel: ObservableObject {
         }
         onboardingServiceState = onboardingAdapter.serviceRegistrationState()
         applySuggestionModeLoadResult(suggestionModeStore.load())
+        if accountHomePath == nil, let home = try? onboardingAdapter.accountHomeDirectoryPath() {
+            accountHomePath = home
+        }
         do {
             let saved = try onboardingAdapter.configuredProjectPathsIfPresent()
             configuredProjectPaths = saved ?? []

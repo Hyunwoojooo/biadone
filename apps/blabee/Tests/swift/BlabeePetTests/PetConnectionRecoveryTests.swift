@@ -30,7 +30,12 @@ private final class RecoveryAdapter: PetOnboardingAdapting {
     var registration: PetServiceRegistrationState = .notRegistered
     var projects = ["/fixture/one", "/fixture/two"]
     var projectReadFails = false
+    var home: String? = "/fixture/home"
     func serviceRegistrationState() -> PetServiceRegistrationState { registration }
+    func accountHomeDirectoryPath() throws -> String {
+        guard let home else { throw CoordinatorError("fixture_home_unavailable") }
+        return home
+    }
     func configuredProjectPaths() throws -> [String] {
         if projectReadFails { throw CoordinatorError("fixture_config_read_failed") }
         return projects
@@ -181,6 +186,50 @@ struct PetConnectionRecoveryTests {
         #expect(viewModel.codexHookReadiness == .unchecked)
         #expect(viewModel.hookReadinessProjectPath == "/fixture/two")
         #expect(await hooks.requests == ["/fixture/one"])
+    }
+
+    @Test("With all folders, Hook trust is checked in the account home and no project is offered")
+    func allFoldersHookTarget() async {
+        let hooks = RecoveryHookManager()
+        let adapter = RecoveryAdapter()
+        adapter.projects = ["/", "/fixture/one", "/fixture/two"]
+        let viewModel = model(hooks: hooks, adapter: adapter)
+        await viewModel.beginOnboarding()
+        await viewModel.refreshCodexPluginSetup()
+        // One target, so the "project to check" menu has nothing to choose.
+        #expect(viewModel.hookReadinessProjectPaths == ["/fixture/home"])
+        #expect(viewModel.hookReadinessProjectPath == "/fixture/home")
+        viewModel.selectHookProject("/fixture/one")
+        viewModel.selectHookProject("/")
+        #expect(viewModel.hookReadinessProjectPath == "/fixture/home")
+        let check = Task { await viewModel.checkCodexHooks() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !(await hooks.hasStarted()), ContinuousClock.now < deadline { await Task.yield() }
+        await hooks.finish()
+        await check.value
+        #expect(await hooks.requests == ["/fixture/home"])
+        #expect(viewModel.codexHookReadiness == .trusted)
+    }
+
+    @Test("All folders without a known account home has no Hook target; the root is never checked")
+    func allFoldersWithoutHomeHasNoHookTarget() async {
+        let hooks = RecoveryHookManager()
+        let adapter = RecoveryAdapter()
+        adapter.projects = ["/", "/fixture/one"]
+        adapter.home = nil
+        let viewModel = model(hooks: hooks, adapter: adapter)
+        await viewModel.beginOnboarding()
+        await viewModel.refreshCodexPluginSetup()
+        #expect(viewModel.hookReadinessProjectPaths.isEmpty && viewModel.hookReadinessProjectPath == nil)
+        #expect(!viewModel.canCheckCodexHooks)
+        let check = Task { await viewModel.checkCodexHooks() }
+        // Release a wrongly started inspection so a regression fails instead of hanging.
+        var spins = 0
+        while !(await hooks.hasStarted()), spins < 50 { await Task.yield(); spins += 1 }
+        await hooks.finish()
+        await check.value
+        #expect(await hooks.requests.isEmpty)
+        #expect(viewModel.codexHookReadiness == .unchecked)
     }
 
     @Test("Plugin reinspection withdraws a previously pending Hook result")
