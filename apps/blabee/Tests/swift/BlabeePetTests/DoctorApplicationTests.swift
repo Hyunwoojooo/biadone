@@ -1330,6 +1330,29 @@ func doctorProjectScopeAndDaemonStatus() throws {
     #expect(try doctorCheck(execution, id: "daemon_status").code == "daemon_status_malformed")
 }
 
+@Test("Doctor project scope treats / as all folders and never matches a sibling prefix")
+func doctorProjectScopeAllFoldersAndSiblingPrefix() throws {
+    let fixture = try DoctorFixture()
+    let allFolders = fixture.dependencies(daemonProjects: [["cwd": "/", "enabled": true]])
+    for project in ["/", "/Users/x/a", "/private/tmp/b", "/tmp/blabee-doctor-enabled"] {
+        let execution = DoctorApplication(dependencies: allFolders)
+            .run(arguments: try fixture.arguments(project: project))
+        #expect(try doctorCheck(execution, id: "daemon_status").status == .pass)
+        #expect(try doctorCheck(execution, id: "project_scope").code == "project_scope_ok")
+    }
+
+    let listed = fixture.dependencies(daemonProjects: [["cwd": "/a", "enabled": true]])
+    for (project, code) in [
+        ("/a", "project_scope_ok"), ("/a/b", "project_scope_ok"),
+        ("/ab", "project_not_enabled"), ("/", "project_not_enabled"),
+    ] {
+        let execution = DoctorApplication(dependencies: listed)
+            .run(arguments: try fixture.arguments(project: project))
+        #expect(try doctorCheck(execution, id: "daemon_status").status == .pass)
+        #expect(try doctorCheck(execution, id: "project_scope").code == code)
+    }
+}
+
 @Test("Doctor accepts legacy status and classifies bounded reconciliation states")
 func doctorReconciliationStatus() throws {
     let fixture = try DoctorFixture()

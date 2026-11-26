@@ -294,6 +294,66 @@ func blabeePetPermissionPreservesCallerCWD(pathSuffix: String) throws {
     #expect(throws: (any Error).self) { try PetSnapshot.parse(petTestData(object)) }
 }
 
+// The service has accepted a command in any folder of the session's project
+// since 2026-11-14 (`permissionPath(_:belongsTo:)`), and reports the command's
+// real folder. The Pet must resolve the same request instead of rejecting the
+// whole snapshot.
+@Test("BlabeePet resolves a prompt-bound permission request from a project subfolder",
+      .petLanguage(.korean))
+func blabeePetPermissionRequestFromProjectSubfolder() throws {
+    var object = petTestSnapshotObject(
+        cards: [], permissionRequests: [PetTestPermissionRequest(suffix: "subfolder")]
+    )
+    var projects = try #require(object["projects"] as? [[String: Any]])
+    projects[0]["cwd"] = "/tmp/p"
+    object["projects"] = projects
+    var requests = try #require(object["permission_requests"] as? [[String: Any]])
+    requests[0]["cwd"] = "/tmp/p/sub"
+    object["permission_requests"] = requests
+
+    let snapshot = try PetSnapshot.parse(petTestData(object))
+    let request = try #require(snapshot.permissionRequests.first)
+    #expect(!request.isNativeSubagent)
+    #expect(request.projectID == "project_subfolder")
+    #expect(request.cwd == "/tmp/p/sub")
+}
+
+private func petScopedPermissionSnapshotObject(project: String, cwd: String) throws -> [String: Any] {
+    var object = petTestSnapshotObject(
+        cards: [], permissionRequests: [PetTestPermissionRequest(suffix: "scope")]
+    )
+    var projects = try #require(object["projects"] as? [[String: Any]])
+    projects[0]["cwd"] = project
+    object["projects"] = projects
+    var requests = try #require(object["permission_requests"] as? [[String: Any]])
+    requests[0]["cwd"] = cwd
+    object["permission_requests"] = requests
+    return object
+}
+
+// The project "/" means all folders: every absolute folder belongs to it.
+@Test("BlabeePet resolves prompt-bound permission requests under the all-folders project",
+      .petLanguage(.korean), arguments: ["/Users/x/a", "/private/tmp/b", "/"])
+func blabeePetPermissionRequestUnderAllFoldersProject(cwd: String) throws {
+    let object = try petScopedPermissionSnapshotObject(project: "/", cwd: cwd)
+    let snapshot = try PetSnapshot.parse(petTestData(object))
+    #expect(snapshot.projects.map(\.cwd) == ["/"])
+    let request = try #require(snapshot.permissionRequests.first)
+    #expect(!request.isNativeSubagent)
+    #expect(request.projectID == "project_scope")
+    #expect(request.cwd == cwd)
+}
+
+@Test("BlabeePet keeps rejecting prompt-bound permission requests outside their project",
+      .petLanguage(.korean),
+      arguments: [("/a", "/b"), ("/a", "/ab"), ("/a/b", "/a"), ("/a", "/")])
+func blabeePetPermissionRequestOutsideProject(project: String, cwd: String) throws {
+    let object = try petScopedPermissionSnapshotObject(project: project, cwd: cwd)
+    #expect(throws: PetModelError.invalid("permission_requests.binding")) {
+        try PetSnapshot.parse(petTestData(object))
+    }
+}
+
 @Test("BlabeePet parses managed approvals independently from Hook sessions", .petLanguage(.korean))
 func blabeePetManagedCommandApprovalParsing() throws {
     let first = PetTestManagedCommandApproval(

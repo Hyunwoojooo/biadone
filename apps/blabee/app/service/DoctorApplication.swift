@@ -1661,9 +1661,8 @@ private extension DoctorApplication {
         }
         let requested = projectURL.standardizedFileURL.path
         let matched = projects.contains { project in
-            guard project.enabled else { return false }
-            if project.cwd == "/" { return requested.hasPrefix("/") }
-            return requested == project.cwd || requested.hasPrefix(project.cwd + "/")
+            project.enabled
+                && CoordinatorProjectScope.contains(project: project.cwd, path: requested)
         }
         guard matched else {
             return DoctorCheck(

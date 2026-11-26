@@ -23,6 +23,7 @@ let coordinatorSwiftSources: [String] = [
     "engine/routing/ContinuationToken.swift",
     "engine/routing/CoordinatorBinding.swift",
     "engine/routing/CoordinatorNextTurnDispatcher.swift",
+    "engine/routing/CoordinatorProjectScope.swift",
     "engine/routing/CoordinatorRoutingApplication.swift",
     "engine/semantic/BlabeeSuggestionMode.swift",
     "engine/semantic/CoordinatorSemanticApplication.swift",

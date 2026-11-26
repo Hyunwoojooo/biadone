@@ -5100,7 +5100,7 @@ private extension CoordinatorOperationalApplication {
 
     private func project(containing path: String) -> Project? {
         projects.values
-            .filter { path == $0.path || path.hasPrefix($0.path + "/") }
+            .filter { CoordinatorProjectScope.contains(project: $0.path, path: path) }
             .max { $0.path.count < $1.path.count }
     }
 

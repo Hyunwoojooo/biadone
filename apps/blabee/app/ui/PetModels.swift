@@ -1260,14 +1260,14 @@ struct PetSnapshot: Sendable, Equatable {
                     // Once selected, ACK uses the stored binding even if a prompt
                     // registers the child session or project configuration changes.
                     guard let project = projectByID[request.projectID],
-                          projectPath == project.cwd || projectPath.hasPrefix(project.cwd + "/")
+                          CoordinatorProjectScope.contains(project: project.cwd, path: projectPath)
                     else { throw PetModelError.invalid("permission_requests.binding") }
                     continue
                 }
                 // Native child turns have no prompt-bound session authority. Match
                 // the coordinator's most-specific project, including disabled roots.
                 let project = projects
-                    .filter { projectPath == $0.cwd || projectPath.hasPrefix($0.cwd + "/") }
+                    .filter { CoordinatorProjectScope.contains(project: $0.cwd, path: projectPath) }
                     .max { $0.cwd.count < $1.cwd.count }
                 try petRequire(
                     project?.projectID == request.projectID
@@ -1277,8 +1277,12 @@ struct PetSnapshot: Sendable, Equatable {
                 )
                 continue
             }
+            // The service accepts a command in any folder of the session's
+            // project (2026-11-14) and reports that folder, so "inside the
+            // project" is the check here too. Requiring the project folder
+            // itself rejected the whole snapshot for a command in a subfolder.
             guard let project = projectByID[request.projectID],
-                  project.cwd.utf8.elementsEqual(projectPath.utf8),
+                  CoordinatorProjectScope.contains(project: project.cwd, path: projectPath),
                   let session = sessions.first(where: {
                       $0.projectID == request.projectID
                           && $0.sessionID == request.sessionID

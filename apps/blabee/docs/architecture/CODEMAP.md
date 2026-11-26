@@ -185,6 +185,7 @@ src/coordinator-swift/
 │       ├── CoordinatorError.swift
 │       ├── RFC3339Instant.swift           # exact nanosecond 시각
 │       ├── CoordinatorBinding.swift       # typed 9-field binding/key
+│       ├── CoordinatorProjectScope.swift  # 프로젝트 포함 판단("/" = 모든 폴더)
 │       ├── ContinuationToken.swift        # CSPRNG, SHA/HMAC, constant-work 비교
 │       ├── IdentifierNormalization.swift  # NFC 저장 ID + UTF-8 exact 참조
 │       ├── CoordinatorSemanticState.swift # 12개 이벤트 replay/projection
