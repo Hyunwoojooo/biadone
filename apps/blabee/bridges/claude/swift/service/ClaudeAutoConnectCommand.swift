@@ -233,7 +233,7 @@ enum ClaudeAutoConnectCommand {
     }
 
     private static func notice(_ text: String) {
-        FileHandle.standardError.write(Data(("[blabee] " + text + "\n").utf8))
+        ClaudeTerminalNotice.write("[blabee] " + text + "\n")
     }
 
     private static func noticePreparationFailure() {

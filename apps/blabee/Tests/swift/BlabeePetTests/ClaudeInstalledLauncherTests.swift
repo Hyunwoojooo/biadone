@@ -660,4 +660,39 @@ struct ClaudeInstalledLauncherNoticeTests {
         #expect(DispatchTime.now().uptimeNanoseconds - started < 2_000_000_000)
         #expect(ClaudeInstalledLauncher.boundedIdentityRead(seconds: 5) { "read" } == "read")
     }
+
+    @Test("A terminal notice reaches an open descriptor unchanged")
+    func terminalNoticeIsWritten() throws {
+        let pipe = Pipe()
+        ClaudeTerminalNotice.write("[blabee] 안내\n", to: pipe.fileHandleForWriting)
+        try pipe.fileHandleForWriting.close()
+        #expect(try pipe.fileHandleForReading.readToEnd() == Data("[blabee] 안내\n".utf8))
+    }
+
+    /// 2026-11-24: after its terminal closed, the launcher wrote a notice with
+    /// `FileHandle.write(_:)`, which raises an Objective-C exception on a failed
+    /// write and ended the process with SIGABRT. Reaching the end of this test
+    /// is the check. No pipe with a closed reader is used: that is SIGPIPE.
+    @Test("A terminal notice that cannot be written is dropped without ending the process",
+          arguments: ["closed", "read-only"])
+    func terminalNoticeWriteFailureIsIgnored(_ variation: String) throws {
+        let source = open("/dev/null", (variation == "closed" ? O_WRONLY : O_RDONLY) | O_CLOEXEC)
+        try #require(source >= 0)
+        let handle: FileHandle
+        if variation == "closed" {
+            // Close a descriptor numbered far above the ones in use, so nothing
+            // else in this process can be handed the same number before the write.
+            var limit = rlimit()
+            try #require(getrlimit(RLIMIT_NOFILE, &limit) == 0)
+            let high = fcntl(source, F_DUPFD_CLOEXEC, Int32(min(limit.rlim_cur, 4_096)) - 16)
+            close(source)
+            try #require(high >= 0)
+            close(high)
+            handle = FileHandle(fileDescriptor: high, closeOnDealloc: false)
+        } else {
+            handle = FileHandle(fileDescriptor: source, closeOnDealloc: true)
+        }
+        ClaudeTerminalNotice.write("Blabee notice\n", to: handle)
+        ClaudeTerminalNotice.write("", to: handle)
+    }
 }

@@ -138,7 +138,8 @@ enum ClaudeInstalledLauncher {
             if ownedChild == nil || ownedChild?.isReaped == true {
                 do { try payloadUse?.complete() }
                 catch {
-                    FileHandle.standardError.write(Data(PetL10n.text("Unable to confirm that the Blabee executable is no longer in use. Cleanup of the previous connection runtime may be delayed.\n", korean: "Blabee 실행 파일 사용 종료를 확인하지 못했습니다. 이전 연결 실행 사본의 정리가 늦어질 수 있습니다.\n").utf8))
+                    // The terminal may already be closed when this runs.
+                    ClaudeTerminalNotice.write(PetL10n.text("Unable to confirm that the Blabee executable is no longer in use. Cleanup of the previous connection runtime may be delayed.\n", korean: "Blabee 실행 파일 사용 종료를 확인하지 못했습니다. 이전 연결 실행 사본의 정리가 늦어질 수 있습니다.\n"))
                 }
             }
         }
@@ -429,6 +430,17 @@ enum ClaudeInstalledLauncher {
     private static func failure(_ suffix: String) -> CoordinatorError { ClaudeInstalledLaunchConfiguration.failure(suffix) }
 }
 
+/// Notices the launcher and the shim command print for the person at the
+/// terminal. They are a courtesy: once that terminal is closed the write
+/// fails, and a failed notice must never end the launcher or its Claude child.
+enum ClaudeTerminalNotice {
+    /// Drops the notice when the write fails. `FileHandle.write(_:)` raises
+    /// an Objective-C exception instead, which Swift cannot catch (SIGABRT).
+    static func write(_ text: String, to handle: FileHandle = .standardError) {
+        try? handle.write(contentsOf: Data(text.utf8))
+    }
+}
+
 private final class ClaudeInstalledDisconnectState: @unchecked Sendable {
     private let lock = NSLock()
     private var disconnected = false
@@ -680,7 +692,7 @@ private final class ClaudeInstalledTerminal {
         // its own foreground child is running. Defer notices while another job
         // owns the terminal; never change the user's termios flags.
         try? Self.withTTOUBlocked {
-            FileHandle.standardError.write(Data(notice.utf8))
+            ClaudeTerminalNotice.write(notice)
         }
     }
     func handOff(to pid: pid_t, restoring saved: termios? = nil) throws {
